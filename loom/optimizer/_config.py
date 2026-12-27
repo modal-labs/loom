@@ -8,9 +8,10 @@ from ..numerics import DType
 
 
 @dataclass(frozen=True, kw_only=True)
-class AdamW:
+class AdamWConfig:
     """AdamW with FP32 updates and optional stochastically rounded BF16 moments."""
 
+    name = "AdamW"
     moment_dtype: DType = DType.FP32
 
     def __post_init__(self) -> None:

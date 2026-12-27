@@ -41,8 +41,8 @@ from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
-from .optimizer._config import AdamW, validate_offload_fraction
-from .optimizer.adam import MasterAdamW
+from .optimizer._config import AdamWConfig, validate_offload_fraction
+from .optimizer.adam import AdamW
 from .parallelism import (
     ExpertParallel,
     Parallelism,
@@ -111,7 +111,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
-    optimizer: AdamW = AdamW()
+    optimizer: AdamWConfig = AdamWConfig()
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_reduce_scatter: str | None = None
@@ -125,8 +125,8 @@ class TrainingConfig:
             and self.expert_grad_rounding != "stochastic"
         ):
             raise ValueError("MXFP8 training uses stochastic rounding")
-        if not isinstance(self.optimizer, AdamW):
-            raise TypeError("optimizer must be an AdamW configuration")
+        if not isinstance(self.optimizer, AdamWConfig):
+            raise TypeError("optimizer must be an AdamWConfig")
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         object.__setattr__(
@@ -734,7 +734,7 @@ class Trainer:
             elif active:
                 optimizer.step()
         finally:
-            if isinstance(optimizer, MasterAdamW):
+            if isinstance(optimizer, AdamW):
                 # A nonfinite norm can abort before step consumes the scale.
                 optimizer.gradient_multiplier = None
             for p, grad in held:
@@ -956,7 +956,7 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
-    optimizer: AdamW = AdamW(),
+    optimizer: AdamWConfig = AdamWConfig(),
     offload_optimizer_state: float = 0.0,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas and initialize the requested optimizer."""
@@ -970,8 +970,8 @@ def training_optimizer(
 
     offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
     full = full_fine_tuning(model)
-    if not isinstance(optimizer, AdamW):
-        raise TypeError("optimizer must be an AdamW configuration")
+    if not isinstance(optimizer, AdamWConfig):
+        raise TypeError("optimizer must be an AdamWConfig")
     moment_dtype = optimizer.moment_dtype
     if not full and moment_dtype != DType.FP32:
         raise ValueError(
@@ -1029,7 +1029,7 @@ def training_optimizer(
         offsets = None
         if ep is not None and moment_dtype == DType.BF16:
             offsets = {p: ep.group.rank() * p.numel() for p in owners}
-        opt = MasterAdamW(
+        opt = AdamW(
             groups,
             moment_dtype=moment_dtype,
             expert_offsets=offsets,
@@ -1082,7 +1082,7 @@ def temporary_update(
     from .optimizer.adam import fresh_optimizer
 
     scratch = fresh_optimizer(optimizer)
-    if isinstance(scratch, MasterAdamW):
+    if isinstance(scratch, AdamW):
         scratch.discard_after_step = True
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))

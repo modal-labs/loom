@@ -11,7 +11,7 @@ try:
     import triton
     import triton.language as tl
 
-    from .rounding import philox_words
+    from .rounding import philox_words, round_bf16
 except ImportError:
     triton = None
 
@@ -54,11 +54,7 @@ if triton is not None:
         value = tl.load(Grad + row * stride + col, valid, 0)
         first = base // 4 + start // 4 + tl.arange(0, BLOCK // 4)
         words = philox_words(State, first).reshape(BLOCK)
-        bits = value.to(tl.uint32, bitcast=True)
-        # Adding 65535 - draw carries into the BF16 bits iff low16 > draw.
-        rounded = (bits + ((~words.to(tl.uint32)) >> 16)) >> 16
-        rounded = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, rounded)
-        result = rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        result = round_bf16(value, words)
         tl.store(Out + row * out_stride + col, result, valid)
 
 

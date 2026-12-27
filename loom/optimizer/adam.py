@@ -13,7 +13,7 @@ from torch.optim.adamw import adamw
 from ..host_memory import local_memory
 from ..kernels.adam import adamw_bf16_moments, moment_draws
 from ..numerics import DType
-from ._config import validate_offload_fraction
+from ._config import AdamWConfig, validate_offload_fraction
 from .sharding import OptimizerShard, buckets, gather_weights, local
 
 
@@ -24,7 +24,7 @@ def adam_state(
     master: bool,
     staging: str | torch.device | None = None,
     offload_optimizer_state: bool = False,
-    moment_dtype: DType = DType.FP32,
+    moment_dtype: DType | None = None,
 ) -> dict[str, Tensor]:
     """Allocate live Adam state or a dormant DCP destination with step -1."""
     offload = offload_optimizer_state and param.is_cuda
@@ -73,7 +73,7 @@ def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
     """Copy the update policy without sharing live state or parameter groups."""
     groups = [dict(group) for group in optimizer.param_groups]
     fresh = type(optimizer)(groups)
-    if isinstance(optimizer, MasterAdamW) and isinstance(fresh, MasterAdamW):
+    if isinstance(optimizer, AdamW) and isinstance(fresh, AdamW):
         # Reuse the original placement even if group settings have changed.
         fresh.shards = optimizer.shards
         fresh.moment_dtype = optimizer.moment_dtype
@@ -83,7 +83,7 @@ def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
     return fresh
 
 
-class MasterAdamW(torch.optim.AdamW):
+class AdamW(torch.optim.AdamW):
     """Keep model parameters in the optimizer groups for replicas, FSDP and DCP.
 
     AdamW keeps FP32 masters for low-precision weights. Replicas
@@ -112,9 +112,7 @@ class MasterAdamW(torch.optim.AdamW):
         # Full fine-tuning supplies a layout even when there are no replicas.
         # Adapter optimizers keep their existing moment-only offload policy.
         self.shards = shards
-        self.moment_dtype = DType(moment_dtype)
-        if self.moment_dtype not in (DType.FP32, DType.BF16):
-            raise ValueError("AdamW moments must be fp32 or bf16")
+        self.moment_dtype = AdamWConfig(moment_dtype=moment_dtype).moment_dtype
         self._draws = {}
         if self.moment_dtype == DType.BF16:
             expert_offsets = expert_offsets or {}
@@ -153,11 +151,9 @@ class MasterAdamW(torch.optim.AdamW):
                 weight = shard.view(p) if shard else local(p)
                 master = self.needs_master(p)
                 moments = 3 if group["amsgrad"] else 2
-                item = (
-                    2
-                    if self.moment_dtype == DType.BF16
-                    else (4 if master else p.element_size())
-                )
+                item = 4 if master else p.element_size()
+                if self.moment_dtype == DType.BF16:
+                    item = 2
                 sizes[p] = weight.numel() * (
                     moments * item + 4 * int(self.offload_master and master)
                 )
@@ -199,9 +195,7 @@ class MasterAdamW(torch.optim.AdamW):
         try:
             for group in self.param_groups:
                 if group["differentiable"]:
-                    raise ValueError(
-                        "MasterAdamW does not support differentiable updates"
-                    )
+                    raise ValueError("AdamW does not support differentiable updates")
                 active = [p for p in group["params"] if p.grad is not None]
                 # Bound staging to a bucket or one large leaf.
                 for replicas, params in buckets(active, self.shards):
@@ -283,39 +277,23 @@ class MasterAdamW(torch.optim.AdamW):
             shard = self.shards.get(p) if self.shards else None
             leaves.append(shard.view(p) if shard else local(p))
             grad = shard.view(grad) if shard else local(grad)
-            grads.append(
-                grad
-                if self.moment_dtype == DType.BF16
-                else grad.to(states[-1]["exp_avg"].dtype)
-            )
+            grads.append(grad.to(torch.float32 if self.needs_master(p) else p.dtype))
 
-        # All arithmetic is pointwise on the local shard. Keep DTensors in
-        # optimizer.state so DCP can redistribute the master and both moments.
         weights = stage("master") if "master" in states[0] else leaves
+        steps = [state["step"] for state in states]
         if self.moment_dtype == DType.BF16:
-            steps = [s["step"] for s in states]
             torch._foreach_add_(steps, 1)
-            for p, weight, grad, m, v, step in zip(
-                params,
-                weights,
-                grads,
-                stage("exp_avg"),
-                stage("exp_avg_sq"),
-                steps,
-                strict=True,
-            ):
+            m, v = stage("exp_avg"), stage("exp_avg_sq")
+            for i, p in enumerate(params):
                 adamw_bf16_moments(
-                    weight,
-                    grad,
-                    m,
-                    v,
-                    step,
+                    weights[i],
+                    grads[i],
+                    m[i],
+                    v[i],
+                    steps[i],
                     self._draws[p],
                     self.gradient_multiplier,
-                    lr=group["lr"],
-                    betas=group["betas"],
-                    eps=group["eps"],
-                    weight_decay=group["weight_decay"],
+                    group,
                 )
         else:
             # Splitting a projection inside an expert bank can leave gaps between
@@ -342,7 +320,7 @@ class MasterAdamW(torch.optim.AdamW):
                 stage("exp_avg"),
                 stage("exp_avg_sq"),
                 stage("max_exp_avg_sq") if group["amsgrad"] else [],
-                [s["step"] for s in states],
+                steps,
                 foreach=group["foreach"],
                 capturable=group["capturable"],
                 fused=group["fused"],
@@ -398,10 +376,7 @@ class MasterAdamW(torch.optim.AdamW):
                                     value, device="cpu", dtype=dtype, pin_memory=True
                                 ).copy_(value)
                     else:
-                        value = value.to(
-                            device=p.device,
-                            dtype=dtype,
-                        )
+                        value = value.to(device=p.device, dtype=dtype)
                     restored[p][name] = value
         super().load_state_dict({**state_dict, "state": saved})
         for p, entry in restored.items():

@@ -16,6 +16,8 @@ try:
     import triton
     import triton.language as tl
     from triton.language.extra.cuda import libdevice
+
+    from .rounding import round_bf16
 except ImportError:
     triton = None
 
@@ -53,13 +55,6 @@ if triton is not None:
             index //= shape[i]
         return offset + index * strides[0]
 
-    @triton.jit
-    def _round_bf16(x: tl.tensor, noise: tl.tensor) -> tl.tensor:
-        bits = x.to(tl.uint32, bitcast=True)
-        rounded = (bits >> 16) + (noise < (bits & 0xFFFF))
-        rounded = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, rounded)
-        return rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
-
     # Preserve n alignment so the tail mask allows vectorized loads and stores.
     @triton.jit(do_not_specialize=["key", "offset"])
     def _adamw(
@@ -68,27 +63,20 @@ if triton is not None:
         M: tl.tensor,
         V: tl.tensor,
         Step: tl.tensor,
-        Scale: tl.tensor,
-        scale: tl.float32,
+        scale: tl.tensor,
         n: tl.int64,
         key: tl.int64,
         offset: tl.int64,
         shape: tl.tuple,
         strides: tl.tuple,
-        grad_strides: tl.tuple,
-        master_strides: tl.tuple,
-        moment_strides: tl.tuple,
-        decay: tl.float32,
-        lerp: tl.float32,
-        beta2: tl.float32,
-        square: tl.float32,
-        log_b1: tl.float32,
-        log_b2: tl.float32,
-        eps: tl.float32,
-        lr: tl.float32,
+        layout: tl.tuple,
+        hyperparams: tl.tuple,
+        SCALE_PTR: tl.constexpr,
         ALIGNED: tl.constexpr,
         BLOCK: tl.constexpr,
     ) -> None:
+        master_strides, grad_strides, moment_strides = layout
+        lr, decay, eps, lerp, beta2, square, log_b1, log_b2 = hyperparams
         start = tl.program_id(0).to(tl.int64) * BLOCK
         i = start + tl.arange(0, BLOCK)
         valid = i < n
@@ -110,10 +98,7 @@ if triton is not None:
         mi = _offsets(i, shape, moment_strides)
         gi = _offsets(i, shape, grad_strides)
         g = tl.load(Grad + gi, valid, 0.0).to(tl.float32)
-        if Scale is not None:
-            g *= tl.load(Scale).to(tl.float32)
-        else:
-            g *= scale
+        g *= tl.load(scale).to(tl.float32) if SCALE_PTR else scale
         m = tl.load(M + mi, valid, 0.0).to(tl.float32)
         v = tl.load(V + mi, valid, 0.0).to(tl.float32)
         w = tl.load(Master + wi, valid, 0.0)
@@ -124,8 +109,8 @@ if triton is not None:
         correction = 1.0 / tl.sqrt(-libdevice.expm1(step * log_b2))
         w = w * decay - step_size * m / (tl.sqrt(v) * correction + eps)
         tl.store(Master + wi, w, valid)
-        tl.store(M + mi, _round_bf16(m, noise & 0xFFFF), valid)
-        tl.store(V + mi, _round_bf16(v, noise >> 16), valid)
+        tl.store(M + mi, round_bf16(m, noise << 16), valid)
+        tl.store(V + mi, round_bf16(v, noise), valid)
 
 
 def adamw_bf16_moments(
@@ -136,38 +121,33 @@ def adamw_bf16_moments(
     step: Tensor,
     draws: MomentDraws,
     scale: float | Tensor | None,
-    *,
-    lr: float,
-    betas: tuple[float, float],
-    eps: float,
-    weight_decay: float,
+    group: dict,
 ) -> None:
     """Apply the unrounded FP32 update before storing the next moments."""
     n = master.numel()
     if not n:
         return
-    b1, b2 = betas
+    b1, b2 = group["betas"]
+    lr, eps = group["lr"], group["eps"]
+    decay = 1 - lr * group["weight_decay"]
+    scale = 1.0 if scale is None else scale
     if not master.is_cuda:
-        g = grad.float()
-        if scale is not None:
-            g = g * scale
+        g = grad.float() * scale
         avg = m.float().lerp_(g, 1 - b1)
         sq = v.float().mul_(b2).addcmul_(g, g, value=1 - b2)
         t = int(step.item())
         denom = sq.sqrt().div_(math.sqrt(1 - b2**t)).add_(eps)
-        master.mul_(1 - lr * weight_decay).addcdiv_(avg, denom, value=-lr / (1 - b1**t))
-        span = (
-            n
-            if not draws.strides
-            else 1
-            + sum((s - 1) * k for s, k in zip(master.shape, draws.strides, strict=True))
-        )
-        words = RoundingDraws(step, draws.key).words((span,), offset=draws.offset)
-        noise = (
-            words.as_strided(master.shape, draws.strides)
-            if draws.strides
-            else words.view_as(master)
-        )
+        master.mul_(decay).addcdiv_(avg, denom, value=-lr / (1 - b1**t))
+        rng = RoundingDraws(step, draws.key)
+        if draws.strides:
+            # Column shards skip the counters belonging to the other ranks.
+            span = 1 + sum(
+                (s - 1) * k for s, k in zip(master.shape, draws.strides, strict=True)
+            )
+            words = rng.words((span,), offset=draws.offset)
+            noise = words.as_strided(master.shape, draws.strides)
+        else:
+            noise = rng.words(master.shape, offset=draws.offset)
         for out, value, bits in ((m, avg, noise & 0xFFFF), (v, sq, noise >> 16)):
             raw = value.view(torch.int32)
             rounded = (raw >> 16) + (bits < (raw & 0xFFFF))
@@ -181,6 +161,8 @@ def adamw_bf16_moments(
     def stride(t: Tensor) -> tuple[int, ...]:
         return (1,) if t.is_contiguous() else t.stride()
 
+    log_b1 = math.log(b1) if b1 else -math.inf
+    log_b2 = math.log(b2) if b2 else -math.inf
     with torch.cuda.device(master.device):
         _adamw[(triton.cdiv(n, block),)](
             master,
@@ -188,24 +170,15 @@ def adamw_bf16_moments(
             m,
             v,
             step.to(master.device),
-            scale if isinstance(scale, Tensor) else None,
-            1.0 if isinstance(scale, Tensor) or scale is None else scale,
+            scale,
             n,
             draws.key,
             draws.offset,
             tuple(master.shape),
             draws.strides or (1,),
-            stride(grad),
-            stride(master),
-            stride(m),
-            1 - lr * weight_decay,
-            1 - b1,
-            b2,
-            1 - b2,
-            math.log(b1) if b1 else -math.inf,
-            math.log(b2) if b2 else -math.inf,
-            eps,
-            lr,
-            not draws.strides and draws.offset % 4 == 0,
-            block,
+            (stride(master), stride(grad), stride(m)),
+            (lr, decay, eps, 1 - b1, b2, 1 - b2, log_b1, log_b2),
+            SCALE_PTR=isinstance(scale, Tensor),
+            ALIGNED=not draws.strides and draws.offset % 4 == 0,
+            BLOCK=block,
         )

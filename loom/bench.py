@@ -813,7 +813,7 @@ def _benchmark(
         "requested_moe_cuda_graph_max_tokens": config.moe_cuda_graph_max_tokens,
         "activation_checkpointing": args.activation_checkpointing,
         "offload_optimizer_state": config.offload_optimizer_state,
-        "optimizer": type(config.optimizer).__name__,
+        "optimizer": config.optimizer.name,
         "optimizer_moment_dtype": args.optimizer_moment_dtype,
         "fused_optimizer": device.type == "cuda",
         "lr": args.lr,
