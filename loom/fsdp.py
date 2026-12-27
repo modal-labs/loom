@@ -190,14 +190,15 @@ def shard_model(
         embedding = model.input_embedding()
         if (
             embedding is not None
-            and not embedding.weight.requires_grad
             and embedding.weight not in ignored
             and embedding.weight is not model.lm_head.weight
         ):
-            # Reshard after lookup and skip the first block's backward
-            # prefetch. Tied weights stay in the root with the output head.
+            # Input embeddings can be large. In the root FSDP parameter group,
+            # the full table stays in memory throughout the decoder. Shard it
+            # separately so we can free it right after lookup.
             _shard_unit(embedding, mesh, ignored)
             assert isinstance(embedding, FSDPModule)
+            # Embedding backward only needs the token IDs and output gradients.
             embedding.set_unshard_in_backward(False)
     for bank in banks:
         prepare = getattr(bank, "prepare_for_fsdp", None)

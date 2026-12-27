@@ -85,14 +85,15 @@ def _input_embedding(rank: int, root: Path) -> None:
         "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
     )
     try:
-        for lora_rank, tied in ((4, False), (4, True), (0, False)):
+        for lora_rank, tied in ((4, False), (4, True), (0, False), (0, True)):
+            torch.manual_seed(71)
             model = build_test_gpt_oss(lora_rank=lora_rank)
             if tied:
                 model.backbone.config.tie_word_embeddings = True
                 model.tie_weights()
             layout.configure_fsdp(model)
             embedding = model.input_embedding()
-            separate = bool(lora_rank) and not tied
+            separate = not tied
             assert isinstance(embedding, FSDPModule) == separate
             assert isinstance(embedding.weight, DTensor)
             assert (embedding.weight is model.lm_head.weight) == tied
@@ -100,23 +101,32 @@ def _input_embedding(rank: int, root: Path) -> None:
             def check_resharded(_module: torch.nn.Module, _args: tuple) -> None:
                 assert isinstance(embedding.weight, DTensor) == separate
 
+            # Look up only rows owned by the other rank so a local embedding
+            # gradient must have come through reduce-scatter.
+            ids = torch.arange(8).view(1, -1) + (1 - rank) * (
+                embedding.num_embeddings // 2
+            )
             with (
                 model.decoder_layers()[0].register_forward_pre_hook(check_resharded),
                 patch.object(
                     dist, "all_gather_single", wraps=dist.all_gather_single
                 ) as gather,
             ):
-                model(torch.arange(8).view(1, -1), head_chunk_size=4).sum().backward()
+                model(ids, head_chunk_size=4).sum().backward()
             # Only the standalone table has a gather of exactly this size.
             # The first block must not prefetch it again during backward.
             sizes = [c.args[0].nbytes for c in gather.call_args_list]
             assert sizes.count(embedding.weight.nbytes) == int(separate)
+            if not lora_rank:
+                grad = embedding.weight.grad
+                assert isinstance(grad, DTensor)
+                assert grad.to_local().count_nonzero()
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
-def test_fsdp_gathers_frozen_untied_embedding_once(tmp_path: Path) -> None:
+def test_fsdp_gathers_untied_embedding_once(tmp_path: Path) -> None:
     run_cpu_workers(_input_embedding, tmp_path)
 
 
