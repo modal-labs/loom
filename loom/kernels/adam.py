@@ -10,7 +10,7 @@ import triton.language as tl
 from torch import Tensor
 from triton.language.extra.cuda import libdevice
 
-from .sr_triton import bf16_from_words, philox_word, round_to_bf16_sr
+from .sr_triton import bf16_from_pairs, philox_word, round_to_bf16_sr
 
 
 @triton.jit
@@ -104,8 +104,7 @@ def _adamw(
             m, v = tl.split(round_to_bf16_sr(tl.join(m, v), seed, offsets))
         else:
             noise = philox_word(seed, offset + _offsets(i, shape, strides))
-            m = bf16_from_words(m, noise << 16)
-            v = bf16_from_words(v, noise)
+            m, v = tl.split(bf16_from_pairs(tl.join(m, v), noise))
     tl.store(M + mi, m, valid)
     tl.store(V + mi, v, valid)
 
