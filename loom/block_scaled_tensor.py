@@ -281,7 +281,8 @@ class BlockScaledTensor(Tensor):
     def _scale_count(self, size: int, dim: int) -> int:
         block = self.block_shape[dim - self.ndim]
         if size % block:
-            raise ValueError(f"{self.format} shards must align to blocks of {block}")
+            unit = "columns" if dim == self.ndim - 1 else "rows"
+            raise ValueError(f"{self.format} shards must align to {block} {unit}")
         return size // block
 
     def _slice_scales(
@@ -374,7 +375,7 @@ class BlockScaledTensor(Tensor):
             return x
         if func in (aten.split.Tensor, aten.split_with_sizes.default):
             dim = (rest[1] if len(rest) > 1 else 0) % x.ndim
-            if dim == x.ndim - 1 and x.format != DType.MXFP8:
+            if dim == x.ndim - 1 and not isinstance(x, MXFP8Parameter):
                 raise ValueError("shard block-scaled weights across matrices or rows")
             # Let ATen validate the sections, then reuse the aligned slice path.
             shards = []
@@ -386,7 +387,7 @@ class BlockScaledTensor(Tensor):
             return shards
         if func in (aten.slice.Tensor, aten.select.int):
             dim = (rest[0] if rest else 0) % x.ndim
-            if dim == x.ndim - 1 and x.format != DType.MXFP8:
+            if dim == x.ndim - 1 and not isinstance(x, MXFP8Parameter):
                 raise ValueError("shard block-scaled weights across matrices or rows")
             if func == aten.select.int and (dim != 0 or x.ndim != 3):
                 raise ValueError("select an entire block-scaled matrix")
