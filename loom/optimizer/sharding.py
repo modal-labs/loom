@@ -12,6 +12,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 
+from ..block_scaled_tensor import MXFP8Parameter
 from ..kernels.rounding import RoundingKey, model_rounding_key
 from ..numerics import DType
 
@@ -213,17 +214,49 @@ def reduce_scatter_gradients(
         del packed, reduced
 
 
+def refresh_weights(leaves: list[Tensor], weights: list[Tensor]) -> None:
+    """Write FP32 masters or saved compute values back into persistent storage."""
+    dense, sources = [], []
+    for leaf, weight in zip(leaves, weights, strict=True):
+        if isinstance(leaf, MXFP8Parameter):
+            leaf.copy_(weight)
+        else:
+            dense.append(leaf)
+            sources.append(weight)
+    if dense:
+        torch._foreach_copy_(dense, sources)
+
+
 def gather_weights(
     params: list[Tensor], shards: dict[Tensor, OptimizerShard], group: dist.ProcessGroup
 ) -> None:
     """Restore each compute replica in place, without gathering FP32 state."""
-    weights, sources = [], []
+    weights, sources, codes, tiles = [], [], [], []
     for p in params:
         shard = shards[p]
-        t = local(p).movedim(shard.dim, 0)
-        if t.numel():
-            weights.append(t)
-            sources.append(t.narrow(0, shard.start, shard.length))
+        t = local(p)
+        if isinstance(t, MXFP8Parameter):
+            owner = shard.view(t)
+            assert isinstance(owner, MXFP8Parameter)
+            for part, source in zip(t.parts, owner.parts, strict=True):
+                full = part.view(torch.uint8).movedim(shard.dim, 0)
+                tile = source.view(torch.uint8).movedim(shard.dim, 0)
+                if len(params) == 1 and shard.dim == 0:
+                    # Avoid staging an entire expert bank for a single large leaf.
+                    _gather([full], [tile], group)
+                else:
+                    codes.append(full)
+                    tiles.append(tile)
+        elif t.numel():
+            weights.append(t.movedim(shard.dim, 0))
+            sources.append(shard.view(t).movedim(shard.dim, 0))
+    _gather(weights, sources, group)
+    _gather(codes, tiles, group)
+
+
+def _gather(
+    weights: list[Tensor], sources: list[Tensor], group: dist.ProcessGroup
+) -> None:
     if not weights:
         return
     n = group.size()

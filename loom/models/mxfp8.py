@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
-import torch
-from torch import nn
+from typing import TYPE_CHECKING, Any
 
+import torch
+from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor, Shard
+
+from ..block_scaled_tensor import MXFP8Parameter
 from ..hardware import training_gpu_family
+from ..host_memory import local_memory
 from ..kernels.rounding import model_rounding_key
 from ..layers.linear import Linear
+from ..optimizer.sharding import local
 from .base import Model
+
+if TYPE_CHECKING:
+    from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+
+    from ..optimizer.adam import MasterAdamW
 
 
 def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
@@ -45,6 +57,7 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
                 continue
             proj.mxfp8_training = (
                 enabled
+                and not proj.fp32_output
                 and proj.weight.requires_grad
                 and min(proj.weight.shape) >= minimum
                 and all(d % 32 == 0 for d in proj.weight.shape)
@@ -56,3 +69,103 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
     if enabled and not converted and not banks:
         raise ValueError("No projections support MXFP8 training in this decoder")
     model.mxfp8_training = enabled
+
+
+def _rank_major_gather(group: FSDPParamGroup) -> None:
+    """Let the extension interleave row shards separately for codes and scales.
+
+    FSDP otherwise reshapes both components to the logical weight size. Keep
+    the actual placement for reducing the dense gradient.
+    """
+    original = group._all_gather_output_fn
+    rows = [
+        p
+        for p in group.fsdp_params
+        if p.fsdp_placement.dim == 1
+        and isinstance(local(p.sharded_param), MXFP8Parameter)
+    ]
+    if not rows:
+        return
+
+    def gather(*args: Any, **kwargs: Any) -> None:
+        try:
+            for p in rows:
+                p.fsdp_placement = Shard(0)
+            original(*args, **kwargs)
+        finally:
+            for p in rows:
+                p.fsdp_placement = Shard(1)
+
+    group._all_gather_output_fn = gather
+
+
+def _can_pack(p: Tensor, optimizer: MasterAdamW) -> bool:
+    # Only independent full tiles may be quantized on different ranks.
+    if isinstance(p, DTensor):
+        placement = p.placements[-1]
+        assert isinstance(placement, Shard)
+        if p.size(placement.dim) % p.device_mesh.size(-1):
+            return False
+    shape = list(local(p).shape)
+    if optimizer.shards and (shard := optimizer.shards.get(p)):
+        if shard.dim == p.ndim - 1 or shape[shard.dim] % shard.group.size():
+            return False
+        shape[shard.dim] = shard.length
+    return min(shape) > 0 and shape[-2] % 32 == shape[-1] % 32 == 0
+
+
+@torch.no_grad()
+def pack_training_weights(model: nn.Module, optimizer: MasterAdamW) -> None:
+    """Replace trainable compute leaves once the exact FP32 owners are known."""
+    from .moe import ExpertBank
+
+    groups = [
+        group
+        for module in model.modules()
+        if isinstance(module, FSDPModule)
+        for group in module._get_fsdp_state()._fsdp_param_groups
+    ]
+    handles = {fp.sharded_param: fp for group in groups for fp in group.fsdp_params}
+
+    def pack(p: Tensor) -> None:
+        if (
+            not p.requires_grad
+            or p.dtype != torch.bfloat16
+            or not _can_pack(p, optimizer)
+        ):
+            return
+        if p in optimizer.initial_masters:
+            return
+        # Process one leaf at a time so that setup does not retain the original
+        # model alongside the packed model and optimizer master.
+        source = optimizer.state_parameter(p).detach()
+        if p in optimizer.offloaded:
+            with local_memory(p.device):
+                master = torch.empty_like(
+                    source,
+                    device="cpu",
+                    pin_memory=True,
+                    dtype=torch.float32,
+                    memory_format=torch.contiguous_format,
+                ).copy_(source)
+        else:
+            master = source.to(
+                torch.float32, copy=True, memory_format=torch.contiguous_format
+            )
+        optimizer.initial_masters[p] = master
+        packed = MXFP8Parameter.pack(local(p).detach())
+        if isinstance(p, DTensor):
+            p._local_tensor = packed
+            handles[p]._sharded_param_data = packed.view(-1)
+        else:
+            torch.utils.swap_tensors(p, nn.Parameter(packed))
+
+    for module in model.modules():
+        if isinstance(module, Linear) and module.mxfp8_training:
+            pack(module.weight)
+        elif isinstance(module, ExpertBank) and module.mxfp8_training:
+            pack(module.gate_up_proj)
+            pack(module.down_proj)
+
+    for group in groups:
+        _rank_major_gather(group)

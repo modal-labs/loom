@@ -91,7 +91,11 @@ def _parameter_policies(
             storage = DType.MXFP8
             compute = backward = DType.BF16
         elif param in mxfp8_weights:
-            storage = DType.from_torch(param.dtype)
+            storage = (
+                shard.format
+                if isinstance(shard, BlockScaledTensor)
+                else DType.from_torch(param.dtype)
+            )
             compute = backward = DType.MXFP8
         elif isinstance(shard, BlockScaledTensor):
             storage = shard.format

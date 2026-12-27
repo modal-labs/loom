@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from ..block_scaled_tensor import BlockScaledTensor
+from ..block_scaled_tensor import BlockScaledTensor, MXFP8Parameter
 from ..hardware import training_gpu_family
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
@@ -87,6 +87,7 @@ class _LinearCtx(
     FunctionCtx[Tensor | None, Tensor | None, Tensor | None, Tensor | None]
 ):
     weight_dtype: torch.dtype
+    width: int
     grad_key: RoundingKey | None
 
 
@@ -98,16 +99,28 @@ class _Linear(Function):
         from .quack import gemm
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
+        ctx.weight_dtype = (
+            torch.float32 if isinstance(weight, MXFP8Parameter) else weight.dtype
+        )
+        ctx.width = weight.size(1)
+        ctx.grad_key = grad_key
+        if not x.numel():
+            return x.new_empty((0, weight.size(0)))
         with torch.cuda.device(x.device):
-            qw, sw, st = convert(
-                weight, MXFP8Buffers.empty(weight.shape, weight.device, adjoint=need_dx)
-            )
+            if isinstance(weight, MXFP8Parameter):
+                values, sw = weight.blocks, weight.gemm_scales()
+                # Keep the logical parameter so FSDP can reshard between passes.
+                saved, st = weight, None
+            else:
+                qw, sw, st = convert(
+                    weight,
+                    MXFP8Buffers.empty(weight.shape, weight.device, adjoint=need_dx),
+                )
+                saved = values = qw[0]
             qx, sx, vx, sv = activation_parts(x, None, True, need_dw)
             assert qx is not None and sx is not None
-            y = gemm(operand(qx, sx, -1), operand(qw[0].T, sw, -2), tuned=False)
-        ctx.weight_dtype = weight.dtype
-        ctx.grad_key = grad_key
-        ctx.save_for_backward(qw if need_dx else None, st, vx, sv)
+            y = gemm(operand(qx, sx, -1), operand(values.T, sw, -2), tuned=False)
+        ctx.save_for_backward(saved if need_dx else None, st, vx, sv)
         # Trim the padded rows without returning a view from a custom Function.
         return y.resize_(x.size(0), weight.size(0))
 
@@ -117,15 +130,28 @@ class _Linear(Function):
     ) -> tuple[Tensor | None, Tensor | None, None]:
         from .quack import gemm
 
-        qw, st, vx, sv = ctx.saved_tensors
         need_dx, need_dw = ctx.needs_input_grad[:2]
+        if not dy.numel():
+            dx = dy.new_empty((0, ctx.width)) if need_dx else None
+            dw = (
+                dy.new_zeros((dy.size(1), ctx.width), dtype=ctx.weight_dtype)
+                if need_dw
+                else None
+            )
+            return dx, dw, None
+        weight, st, vx, sv = ctx.saved_tensors
         dx = dw = None
         with torch.cuda.device(dy.device):
             qy, sy, vy, ys = activation_parts(dy, None, need_dx, need_dw, ctx.grad_key)
             if need_dx:
                 assert qy is not None and sy is not None
-                assert qw is not None and st is not None
-                dx = gemm(operand(qy, sy, -1), operand(qw[0], st, -2), tuned=False)[
+                assert weight is not None
+                if isinstance(weight, MXFP8Parameter):
+                    values, st = weight.blocks, weight.gemm_scales(transpose=True)
+                else:
+                    assert st is not None
+                    values = weight
+                dx = gemm(operand(qy, sy, -1), operand(values, st, -2), tuned=False)[
                     : dy.size(0)
                 ]
             if need_dw:
@@ -143,7 +169,7 @@ class _Linear(Function):
 def mxfp8_linear(
     input: Tensor, weight: Tensor, *, grad_key: RoundingKey | None = None
 ) -> Tensor:
-    """Project BF16 rows using a trainable BF16 or FP32 [out, in] weight.
+    """Project BF16 rows using a native MXFP8 or dense [out, in] weight.
 
     A rounding key enables independent stochastic rounding of dY for dX and dW.
     Token counts may be ragged. Padded rows contribute zero to dW.
@@ -167,8 +193,6 @@ def mxfp8_linear(
         or training_gpu_family(input.device) != "blackwell"
     ):
         raise ValueError("MXFP8 linear requires a shared Blackwell GPU")
-    if not input.numel():
-        return torch.nn.functional.linear(input, weight.to(input.dtype))
     if not torch.is_grad_enabled():
         # FunctionCtx.needs_input_grad only checks requires_grad on its inputs.
         input, weight = input.detach(), weight.detach()

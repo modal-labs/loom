@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Any, Self
 import torch
 from torch import Tensor, nn
 
-from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
+from loom.block_scaled_tensor import (
+    BlockScaledModule,
+    BlockScaledTensor,
+    MXFP8Parameter,
+)
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
@@ -253,10 +257,14 @@ class ExpertBank(BlockScaledModule):
         return self.down_proj.size(0)
 
     def precision_metrics(self) -> dict[str, object]:
+        from loom.optimizer.sharding import local
+
         trainable = self.down_proj.requires_grad
         compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
         metrics: dict[str, object] = {
-            "resident_dtype": self.weight_format,
+            "resident_dtype": DType.MXFP8
+            if isinstance(local(self.down_proj), MXFP8Parameter)
+            else self.weight_format,
             "forward_arithmetic": compute,
             "input_gradient_arithmetic": compute,
             "weight_gradient_arithmetic": compute if trainable else None,

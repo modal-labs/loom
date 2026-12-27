@@ -3,7 +3,7 @@
 Weight codes use one E8M0 scale per 32x32 tile. Forward and dX read these
 same codes in the two GEMM orientations. X and dY use 1x32 scales for forward
 and dX, and independent 32x1 scales, within each expert, for dW. Forward and dX
-return BF16, while dW writes the gradient in the weight's original dtype.
+return BF16, while dW uses the weight's gradient dtype.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
+from loom.block_scaled_tensor import MXFP8Parameter
 from loom.numerics import DType
 
 from ...autograd import Function, FunctionCtx
@@ -33,21 +34,35 @@ if TYPE_CHECKING:
     from ..routing.rows import ExpertRoutes
 
 
-def _weight_operand(master: Tensor, replicas: _Replicas | None) -> BlockScaledOperand:
+def _weight_operand(
+    master: Tensor, replicas: _Replicas | None, *, transpose: bool = False
+) -> BlockScaledOperand:
+    values = master.blocks if isinstance(master, MXFP8Parameter) else master
+    if transpose:
+        values = values.mT
     if replicas is None:
+        if isinstance(master, MXFP8Parameter):
+            return MXFP8Buffers(
+                values.contiguous(), master.gemm_scales(transpose=transpose)
+            ).operand()
         return convert(
-            master, MXFP8Buffers.empty(master.shape, master.device)
+            values, MXFP8Buffers.empty(values.shape, values.device)
         ).operand()
 
     def cast(parts: list[Tensor]) -> None:
-        convert(master, MXFP8Buffers(*parts))
+        if isinstance(master, MXFP8Parameter):
+            parts[0].copy_(values)
+            parts[1].copy_(master.gemm_scales(transpose=transpose))
+        else:
+            convert(values, MXFP8Buffers(*parts))
 
     # The same symmetric buffer receives dW, potentially in FP32.
+    grad_dtype = torch.float32 if isinstance(master, MXFP8Parameter) else master.dtype
     staged = replicas.stage(
         "parameters",
         cast,
-        layout=MXFP8Buffers.layout(master.shape),
-        min_bytes=master.nbytes,
+        layout=MXFP8Buffers.layout(values.shape),
+        min_bytes=values.numel() * grad_dtype.itemsize,
     )
     return MXFP8Buffers(*staged).operand()
 
@@ -61,7 +76,11 @@ class MXFP8ProjectionState:
 
     def __init__(self, bank: MXFP8TrainingWeight) -> None:
         self.weight_shape = tuple(bank.master.shape)
-        self.weight_dtype = bank.master.dtype
+        self.weight_dtype = (
+            torch.float32
+            if isinstance(bank.master, MXFP8Parameter)
+            else bank.master.dtype
+        )
         self.grad_key = bank.grad_key
         self.live_rows = live_moe_rows()
         self.replicas = bank.replicas
@@ -129,7 +148,7 @@ class MXFP8ProjectionState:
             if need_dx:
                 assert master is not None and qy is not None and sy is not None
                 # Recasting a transposed 32x32 tile preserves its codes and scale.
-                adjoint = _weight_operand(master.mT, self.replicas)
+                adjoint = _weight_operand(master, self.replicas, transpose=True)
                 if plan is None:
                     dx = gemm(
                         operand(qy, sy, -1), adjoint, cu_seqlens_m=cu, tuned=False
@@ -293,7 +312,7 @@ class MXFP8Projection(Function):
 
 
 class MXFP8TrainingWeight:
-    """View of an FP32 or BF16 expert bank, quantized afresh per projection.
+    """View of a trainable packed MXFP8 or dense expert bank.
 
     Pass two such banks to loom.layers.run_moe. The same master can be
     shared across calls, and the returned gradient accumulates on that tensor.

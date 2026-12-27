@@ -15,7 +15,7 @@ from ..kernels.adam import adamw_bf16_moments, moment_draws
 from ..numerics import DType
 from ._config import validate_offload_fraction
 from .muon import muon_buckets, muon_update
-from .sharding import OptimizerShard, buckets, gather_weights, local
+from .sharding import OptimizerShard, buckets, gather_weights, local, refresh_weights
 
 
 def adam_state(
@@ -23,6 +23,7 @@ def adam_state(
     group: dict,
     *,
     master: bool,
+    initial_master: Tensor | None = None,
     staging: str | torch.device | None = None,
     offload_optimizer_state: bool = False,
     moment_dtype: DType = DType.FP32,
@@ -47,7 +48,9 @@ def adam_state(
         names.append("max_exp_avg_sq")
     with local_memory(param_device) if offload else nullcontext():
         if master:
-            if staging is None:
+            if initial_master is not None:
+                param = initial_master
+            elif staging is None:
                 # Initialize from the GPU leaf. The first update can use this
                 # copy directly and send only the updated master to the host.
                 param = param.detach().to(torch.float32, copy=True)
@@ -81,6 +84,7 @@ def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
         fresh._draws = optimizer._draws
         fresh.offload_optimizer_state = optimizer.offload_optimizer_state
         fresh.offloaded = optimizer.offloaded.copy()
+        fresh.initial_masters = optimizer.initial_masters.copy()
     return fresh
 
 
@@ -129,6 +133,9 @@ class MasterAdamW(torch.optim.AdamW):
                         expert_offsets.get(p, 0),
                     )
         self.offloaded = self._offload_plan()
+        # A packed compute leaf cannot reconstruct its pre-quantization value.
+        # Transfer ownership to the live state on the first step with a gradient.
+        self.initial_masters: dict[Tensor, Tensor] = {}
         self.discard_after_step = False
         self.gradient_multiplier: float | Tensor | None = None
         self._writeback: torch.cuda.Stream | None = None
@@ -274,10 +281,14 @@ class MasterAdamW(torch.optim.AdamW):
             if grad.is_sparse:
                 raise RuntimeError("AdamW does not support sparse gradients")
             if not self.state.get(p):
+                initial = self.initial_masters.pop(p, None)
+                if initial is not None and self.discard_after_step:
+                    initial = initial.clone()
                 self.state[p] = adam_state(
                     self.state_parameter(p),
                     group,
                     master=self.needs_master(p),
+                    initial_master=initial,
                     offload_optimizer_state=p in self.offloaded,
                     moment_dtype=self.moment_dtype,
                 )
@@ -368,7 +379,7 @@ class MasterAdamW(torch.optim.AdamW):
                 maximize=group["maximize"],
             )
         if weights is not leaves:
-            torch._foreach_copy_(leaves, weights)
+            refresh_weights(leaves, weights)
         return copies
 
     def load_state_dict(self, state_dict: dict) -> None:
@@ -418,4 +429,5 @@ class MasterAdamW(torch.optim.AdamW):
                     restored[p][name] = value
         super().load_state_dict({**state_dict, "state": saved})
         for p, entry in restored.items():
+            self.initial_masters.pop(p, None)
             self.state[p].update(entry)

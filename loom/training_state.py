@@ -20,7 +20,7 @@ from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 from torch.optim import Adam, AdamW
 
-from .block_scaled_tensor import _checkpoint_parts
+from .block_scaled_tensor import MXFP8Parameter, _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
@@ -78,7 +78,9 @@ class TrainingState:
                 offload = isinstance(shadow, MasterAdamW) and param in shadow.offloaded
                 master = isinstance(shadow, MasterAdamW) and shadow.needs_master(param)
                 host_master = offload and shadow.offload_master
+                initial = None
                 if isinstance(shadow, MasterAdamW):
+                    initial = shadow.initial_masters.get(param)
                     param = shadow.state_parameter(param)
                 device = (
                     "cpu"
@@ -90,6 +92,7 @@ class TrainingState:
                         param,
                         group,
                         master=master,
+                        initial_master=initial,
                         staging=device,
                         offload_optimizer_state=offload,
                         moment_dtype=shadow.moment_dtype
@@ -187,7 +190,9 @@ class TrainingState:
                 continue
             owner = value
             weight = value
-            if isinstance(self.optimizer, MasterAdamW) and name in moments:
+            if isinstance(self.optimizer, MasterAdamW) and (
+                name in moments or isinstance(local(value), MXFP8Parameter)
+            ):
                 owner = self.optimizer.state_parameter(value)
                 if full and self.optimizer.needs_master(value):
                     weight = owner
@@ -233,8 +238,10 @@ class TrainingState:
         masters = {}
         for name, param, shard in self._masters():
             master = opt.state[param].pop("master")
-            if not self.optimizer.state.get(param):
-                # Before the first update the compute weight is authoritative.
+            if not self.optimizer.state.get(param) and not isinstance(
+                local(param), MXFP8Parameter
+            ):
+                # Before the first update a dense compute weight is authoritative.
                 local(master).copy_(
                     shard.view(param.detach()) if shard else local(param.detach())
                 )
@@ -245,7 +252,17 @@ class TrainingState:
 
     def model_state_dict(self) -> dict:
         """DCP destination for a weights-only load, with no Adam allocations."""
-        return self._checkpoint(get_model_state_dict(self.model), None)
+        weights = get_model_state_dict(self.model)
+        if isinstance(self.optimizer, MasterAdamW):
+            for name, param, _ in self._masters():
+                if isinstance(local(param), MXFP8Parameter):
+                    entry = self.optimizer.state.get(param)
+                    weights[name] = (
+                        entry["master"]
+                        if entry
+                        else self.optimizer.initial_masters[param]
+                    )
+        return self._checkpoint(weights, None)
 
     def _checkpoint(self, model_state: dict, optimizer_state: dict | None) -> dict:
         for alias, _ in self._aliases():
@@ -301,8 +318,7 @@ class TrainingState:
         )
         # DCP finished the writer's reads before handing us the state dict.
         model_state.update(self._shared_readers())
-        if "optimizer" in state_dict:
-            self._restore_adam(model_state, saved)
+        self._restore_adam(model_state, saved if "optimizer" in state_dict else None)
         for alias, name in self._aliases():
             model_state[alias] = model_state[name]
         set_model_state_dict(self.model, model_state)
@@ -315,11 +331,11 @@ class TrainingState:
             graphs.close()
             _warmup_moe_graphs(model)
 
-    def _restore_adam(self, model: dict, saved: dict) -> None:
+    def _restore_adam(self, model: dict, saved: dict | None) -> None:
         # A step of -1 marks a parameter that has never had a gradient.
         active = {
             name: entry.copy()
-            for name, entry in saved["state"].items()
+            for name, entry in (saved["state"] if saved is not None else {}).items()
             if entry["step"].item() != -1
         }
 
@@ -331,6 +347,17 @@ class TrainingState:
             master = model[name]
             if name in active:
                 active[name]["master"] = master
+            elif isinstance(local(weight), MXFP8Parameter):
+                assert isinstance(self.optimizer, MasterAdamW)
+                entry = self.optimizer.state.get(param)
+                owner = (
+                    entry["master"] if entry else self.optimizer.initial_masters[param]
+                )
+                local(owner).copy_(local(master))
+                if saved is not None:
+                    self.optimizer.initial_masters[param] = owner
+            elif saved is None:
+                continue
             if shard:
                 replicas[weight] = shard
             target = shard.view(weight) if shard else local(weight)
@@ -340,6 +367,8 @@ class TrainingState:
             assert group is not None
             gather_weights(params, replicas, group)
 
+        if saved is None:
+            return
         opt = self._adam_template(moments=False)
         set_optimizer_state_dict(
             self.model,

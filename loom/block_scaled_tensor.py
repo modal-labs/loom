@@ -455,7 +455,8 @@ class BlockScaledTensor(Tensor):
             # FSDP retains a flat storage alias and restores the original view.
             shape = tuple(rest[0])
             flat = shape in ((-1,), (x.numel(),))
-            if x.is_contiguous() and (flat or x.ndim == 1 or shape == x.shape):
+            # DTensor.from_local aliases non-contiguous expert row shards in place.
+            if shape == x.shape or (x.is_contiguous() and (flat or x.ndim == 1)):
                 result = cls(*x.parts, format=x.format, _flat=flat)
                 if (flat or shape == result.shape) and (
                     func == aten.view.default
@@ -546,6 +547,56 @@ class BlockScaledTensor(Tensor):
         return None
 
 
+class MXFP8Parameter(BlockScaledTensor):
+    """Trainable 32×32 codes. Autograd sees a BF16 leaf with dense FP32 gradients."""
+
+    def requires_grad_(self, requires_grad: bool = True) -> Self:
+        Tensor.requires_grad_(self, requires_grad)
+        if requires_grad:
+            self.grad_dtype = torch.float32
+        return self
+
+    @classmethod
+    def __torch_dispatch__(
+        cls,
+        func: torch._ops.OpOverload,
+        types: tuple[type, ...],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        if func == aten.copy_.default:
+            target, source = args[:2]
+            if isinstance(target, cls) and not isinstance(source, BlockScaledTensor):
+                source = source.to(target.device, non_blocking=True)
+                if target.is_contiguous():
+                    return convert(source, target)
+                # A ZeRO-1 row shard can have gaps between experts.
+                packed = cls.pack(source)
+                return target.copy_(packed)
+        if func == aten.is_set_to.default:
+            x, y = args
+            return (
+                isinstance(x, cls)
+                and isinstance(y, cls)
+                and all(a.is_set_to(b) for a, b in zip(x.parts, y.parts, strict=True))
+            )
+        return super().__torch_dispatch__(func, types, args, kwargs)
+
+    @classmethod
+    def pack(cls, weight: Tensor) -> Self:
+        packed = cls.quantize(weight, DType.MXFP8, block_shape=(32, 32))
+        return cls(packed.blocks, packed.scales, format=DType.MXFP8)
+
+    def gemm_scales(self, *, transpose: bool = False) -> Tensor:
+        """Expand one shared scale per tile into CUTLASS's 32×4×4 layout."""
+        scales = self.scales.mT if transpose else self.scales
+        n, k = scales.shape[-2:]
+        if n % 4 or k % 4:
+            scales = torch.nn.functional.pad(scales, (0, -k % 4, 0, -n % 4))
+        grid = scales.reshape(-1, (n + 3) // 4, 4, (k + 3) // 4, 4).transpose(2, 3)
+        return grid.unsqueeze(3).expand(-1, -1, -1, 32, -1, -1).contiguous()
+
+
 def broadcast_block_scaled(module: nn.Module) -> set[str]:
     """Copy rank 0's packed parameters and name those an ordinary broadcast must skip."""
     skipped: set[str] = set(getattr(module, "host_parameter_names", ()))
@@ -586,7 +637,8 @@ def _local(t: Tensor) -> Tensor:
 
 def _checkpoint_parts(weight: Tensor) -> dict[str, Tensor]:
     local = _local(weight)
-    if not isinstance(local, BlockScaledTensor):
+    if not isinstance(local, BlockScaledTensor) or isinstance(local, MXFP8Parameter):
+        # Trainable weights checkpoint the canonical FP32 master, not its codes.
         return {}
     parts = dict(zip(local._checkpoint_suffixes(), local.parts, strict=True))
     if isinstance(weight, DTensor):

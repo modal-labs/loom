@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from pathlib import Path
+
 import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+from torch.distributed.tensor import DTensor
 
+from loom.block_scaled_tensor import MXFP8Parameter
 from loom.layers.linear import Linear
 from loom.models import build_model
+from loom.models.moe import ExpertBank
 from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.numerics import DType
+from loom.optimizer import AdamW, MasterAdamW
+from loom.optimizer.sharding import local
 from loom.parallelism import Parallelism
 from loom.parameter_policy import configure_parameter_numerics
-from loom.train import TrainingConfig
+from loom.train import TrainingConfig, temporary_update, training_optimizer
+from loom.training_state import TrainingState
 
 from .mxfp8 import configure_mxfp8_training
 
 
-def test_training_precision_is_independent_of_storage_and_transport(
+def test_training_precision_selects_resident_formats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model = build_model(
@@ -42,6 +53,13 @@ def test_training_precision_is_independent_of_storage_and_transport(
     assert (
         isinstance(proj, Linear) and proj.mxfp8_training and proj.grad_key is not None
     )
+    configure_mxfp8_training(model, enabled=False)
+    assert all(
+        p.forward != DType.MXFP8 for p in configure_parameter_numerics(model).values()
+    )
+    configure_mxfp8_training(model, enabled=True)
+    training_optimizer(model, torch.device("meta"), 1e-3)
+    assert dict(model.named_parameters()) == original
     # Removing the rounding key must leave the chosen arithmetic intact.
     proj.grad_key = model.expert_banks()[0].grad_key = None
     layout = Parallelism(num_gpus=4, fsdp=2)
@@ -52,9 +70,9 @@ def test_training_precision_is_independent_of_storage_and_transport(
         "mlp.experts.down_proj",
     ):
         policy = policies[prefix + name]
-        assert policy.storage == DType.BF16
+        assert policy.storage == DType.MXFP8
         assert policy.gradient == DType.FP32
-        assert policy.forward_all_gather == DType.BF16
+        assert policy.forward_all_gather == DType.MXFP8
         assert policy.gradient_reduce_scatter == DType.FP32
         assert policy.gradient_all_reduce is None
         assert policy.forward == policy.backward == DType.MXFP8
@@ -64,10 +82,6 @@ def test_training_precision_is_independent_of_storage_and_transport(
         prefix + "linear_attn.in_proj_a.weight",
     ):
         assert policies[name].forward == DType.BF16
-    configure_mxfp8_training(model, enabled=False)
-    assert all(
-        p.forward != DType.MXFP8 for p in configure_parameter_numerics(model).values()
-    )
 
 
 def test_mxfp8_requires_full_training() -> None:
@@ -76,3 +90,145 @@ def test_mxfp8_requires_full_training() -> None:
         configure_mxfp8_training(model, enabled=True)
     with pytest.raises(ValueError, match="training_precision"):
         TrainingConfig(training_precision=DType.NVFP4)
+
+
+class _Projections(torch.nn.Module):
+    """Exercise both expert weights and a dense weight in the same FSDP unit."""
+
+    def __init__(self, device: torch.device) -> None:
+        super().__init__()
+        self.proj = Linear(96, 128, device=device, dtype=torch.bfloat16)
+        self.experts = ExpertBank(128, 96, 2, device=device, dtype=torch.bfloat16)
+        self.mxfp8_training = True
+        self.proj.mxfp8_training = self.experts.mxfp8_training = True
+        self.requires_grad_(True)
+        for p in self.parameters():
+            torch.nn.init.normal_(p, std=0.05)
+
+    def forward(self, x: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:
+        from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+
+        gate, down = self.experts.operands()
+        assert isinstance(gate, MXFP8TrainingWeight) and isinstance(
+            down, MXFP8TrainingWeight
+        )
+        a, b = gate.project(self.proj(x), cu).chunk(2, -1)
+        return down.project(a * b, cu)
+
+
+def _worker(rank: int, store: str) -> None:
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        "nccl", init_method=f"file://{store}", rank=rank, world_size=2, device_id=device
+    )
+    try:
+        for fsdp in (2, 1):
+            torch.manual_seed(123)
+            model = _Projections(device)
+            # Compare the persistent codes with casting FP32 on each projection.
+            reference = deepcopy(model).float()
+            _, opt = training_optimizer(
+                model,
+                device,
+                1e-3,
+                parallelism=Parallelism(num_gpus=2, fsdp=fsdp),
+                offload_optimizer_state=float(fsdp == 2),
+                optimizer=AdamW(moment_dtype=DType.BF16 if fsdp == 2 else DType.FP32),
+            )
+            assert isinstance(opt, MasterAdamW)
+            assert all(isinstance(local(p), MXFP8Parameter) for p in model.parameters())
+            x = torch.randn(
+                147, 96, device=device, dtype=torch.bfloat16, requires_grad=True
+            )
+            cu = torch.tensor([0, 43, len(x)], device=device, dtype=torch.int32)
+            dy = torch.randn(147, 128, device=device, dtype=torch.bfloat16)
+            for _ in range(2):
+                out = model(x, cu)
+                out.backward(dy)
+                ref_x = x.detach().requires_grad_()
+                expected = reference(ref_x, cu)
+                expected.backward(dy)
+                assert x.grad is not None and ref_x.grad is not None
+                assert torch.equal(out, expected) and torch.equal(x.grad, ref_x.grad)
+                x.grad = None
+                for p, ref in zip(
+                    model.parameters(), reference.parameters(), strict=True
+                ):
+                    assert p.grad is not None and p.grad.dtype == torch.float32
+                    grad = (
+                        p.grad.full_tensor() if isinstance(p.grad, DTensor) else p.grad
+                    )
+                    assert ref.grad is not None and torch.equal(grad, ref.grad)
+                opt.step()
+                opt.zero_grad()
+                reference.zero_grad()
+                opt.synchronize_offload()
+                for p, ref in zip(
+                    model.parameters(), reference.parameters(), strict=True
+                ):
+                    master = opt.state[p]["master"]
+                    if fsdp == 2:
+                        assert local(master).is_pinned()
+                    ref.detach().copy_(master.to(device).full_tensor())
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.gpu(count=2, dedicated=True, sm=(100, 103))
+def test_mxfp8_sharded_training(peer_store: str) -> None:
+    pytest.importorskip("quack")
+    torch.multiprocessing.spawn(_worker, args=(peer_store,), nprocs=2)
+
+
+@pytest.mark.filterwarnings(
+    r"ignore:torch\.distributed is disabled, .* in a single process:UserWarning:torch\.distributed\.checkpoint\."
+)
+def test_mxfp8_masters_survive_warmup_and_checkpoint(tmp_path: Path) -> None:
+    device = torch.device("cpu")
+    torch.manual_seed(12)
+    model = _Projections(device)
+    initial = {name: p.detach().float() for name, p in model.named_parameters()}
+    _, opt = training_optimizer(model, device, 0.01)
+    assert isinstance(opt, MasterAdamW)
+    state = TrainingState(model, opt)
+
+    def check(expected: dict[str, torch.Tensor]) -> None:
+        checkpoint = state.state_dict()["model"]
+        assert checkpoint.keys() == expected.keys()
+        for name, p in model.named_parameters():
+            assert isinstance(p, MXFP8Parameter) and p.grad_dtype == torch.float32
+            assert p.storage_bytes == p.numel() + p.numel() // 1024
+            assert torch.equal(expected[name], checkpoint[name])
+            packed = MXFP8Parameter.pack(expected[name])
+            assert torch.equal(
+                p.blocks.view(torch.uint8), packed.blocks.view(torch.uint8)
+            )
+            assert torch.equal(p.scales, packed.scales)
+
+    check(initial)
+    dcp.save({"train": state}, checkpoint_id=tmp_path / "fresh")
+    with temporary_update(model, opt) as scratch:
+        for p in model.parameters():
+            p.grad = torch.randn(p.shape)
+        scratch.step()
+    assert not opt.state
+    check(initial)
+    model.proj.weight.grad = torch.randn(model.proj.weight.shape)
+    opt.step()
+    updated = initial.copy()
+    updated["proj.weight"] = opt.state[model.proj.weight]["master"].clone()
+    assert not torch.equal(initial["proj.weight"], updated["proj.weight"])
+    check(updated)
+    dcp.save({"train": state}, checkpoint_id=tmp_path / "partial")
+    dcp.load({"train": state}, checkpoint_id=tmp_path / "fresh")
+    check(initial)
+    assert not opt.state
+    weights = state.model_state_dict()
+    dcp.load({"train": weights}, checkpoint_id=tmp_path / "partial")
+    state.load_state_dict(weights)
+    check(updated)
+    assert not opt.state
+    dcp.load({"train": state}, checkpoint_id=tmp_path / "partial")
+    check(updated)
+    assert list(opt.state) == [model.proj.weight]

@@ -21,6 +21,7 @@ from loom import (
 )
 from loom._testing import check_moe_replay, small_gpt_oss_config
 from loom.adapters import set_adapter_layout
+from loom.block_scaled_tensor import MXFP8Parameter
 from loom.engine import PackedDocuments, _moe_replay, prepare_microbatch
 from loom.train import ActivationCheckpointing
 from loom.training_state import TrainingState
@@ -114,7 +115,14 @@ def test_local_graph_buckets(case: str) -> None:
         assert not trainer.optimizer.state and not trainer._counts.any()
         for p, original in zip(model.parameters(), weights, strict=True):
             assert p.grad is None
-            assert torch.equal(p, original)
+            if isinstance(p, MXFP8Parameter):
+                packed = MXFP8Parameter.pack(original)
+                assert torch.equal(
+                    p.blocks.view(torch.uint8), packed.blocks.view(torch.uint8)
+                )
+                assert torch.equal(p.scales, packed.scales)
+            else:
+                assert torch.equal(p, original)
 
         # Change live lengths in both buckets, including after a larger replay.
         with register_graph_capture_start_hook(lambda _: pytest.fail("recaptured MoE")):
