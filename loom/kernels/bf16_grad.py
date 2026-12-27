@@ -11,7 +11,7 @@ try:
     import triton
     import triton.language as tl
 
-    from .sr_triton import bf16_from_words, philox_words
+    from .sr_triton import bf16_from_pairs, philox_words
 except ImportError:
     triton = None
 
@@ -55,7 +55,9 @@ if triton is not None:
         first = base // 4 + start // 4 + tl.arange(0, BLOCK // 4)
         seed = tl.load(State[0]) ^ State[1].to(tl.uint64)
         words = philox_words(seed, first).reshape(BLOCK)
-        result = bf16_from_words(value, words)
+        # The wire format uses the high half of one word per element.
+        lo, hi = tl.split(words.reshape(BLOCK // 2, 2))
+        result = bf16_from_pairs(value, (lo >> 16) | (hi & 0xFFFF0000))
         tl.store(Out + row * out_stride + col, result, valid)
 
 
@@ -79,7 +81,7 @@ def pack_bf16(
         bits = grad.view(torch.int32)
         draws = rounding.uniform(grad.shape)
         rounded = (bits >> 16) + (draws < (bits & 0xFFFF) * (2.0**-16))
-        rounded.masked_fill_(grad.isnan(), 0x7FC0)
+        rounded.masked_fill_(grad.isnan(), 0x7FFF)
         return out.copy_(rounded.to(torch.int16).view(torch.bfloat16))
 
     if triton is None:
