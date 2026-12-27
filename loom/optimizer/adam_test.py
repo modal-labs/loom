@@ -6,9 +6,9 @@ import pytest
 import torch
 from torch import nn
 
-from loom import AdamWConfig, DType, TrainingConfig
+from loom import DType, TrainingConfig
 from loom.engine import _moe_replay
-from loom.optimizer import AdamW
+from loom.optimizer import AdamW, AdamWConfig
 from loom.train import temporary_update, training_optimizer
 
 _placements = pytest.mark.parametrize(
