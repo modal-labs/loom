@@ -185,8 +185,11 @@ def _sft_step(rank: int, root: Path) -> None:
         assert len(norms) == 2 and min(norms) > config.backend.clip_grad
         assert metrics.grad_norm == pytest.approx(math.hypot(*norms), rel=2e-5)
         owned = set(model.expert_sharded_parameters())
-        # FSDP shards the base while Loom reduces multi-adapter gradients.
-        assert owned and isinstance(model.get_parameter("lm_head.weight"), DTensor)
+        # FSDP shards the input embedding while the frozen head is replicated.
+        assert owned and isinstance(
+            model.get_parameter("model.embed_tokens.weight"), DTensor
+        )
+        assert not isinstance(model.get_parameter("lm_head.weight"), DTensor)
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue

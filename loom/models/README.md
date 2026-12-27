@@ -94,7 +94,7 @@ each layer for the backward pass. This reduces long-context memory usage.
 | [GLM-5.3-Flash](glm5/)† | 4× B300 | CP4 EP4 | 256K / 256K | 146.7 / 165.2 | 18.99% | 5,697 |
 | [GLM-5.4](glm5/) | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 174.3 / 197.9 | 23.94% | 1,927 |
 | [Muse Glimmer 1.5](muse_glimmer/) | 2× B300 | CP2 FSDP2 | 256K / 256K | 166.3 / 173.3 | 36.91% | 4,262 |
-| [Amazon Ergo](ergo/)† | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 129.2 / 172.8 | 28.70% | 1,779 |
+| [Amazon Ergo](ergo/)† | 8× B300 | CP8 EP8 FSDP8 | 256K / 256K | 121.2 / 163.2 | 28.91% | 1,792 |
 
 _† These runs use `--activation-checkpointing layer_offload`, which offloads layer residuals to host DRAM._
 

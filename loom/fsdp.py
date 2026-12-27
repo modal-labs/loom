@@ -18,6 +18,7 @@ from torch.distributed.fsdp import (
 from torch.distributed.tensor import Shard
 
 from .block_scaled_tensor import BlockScaledTensor, prepare_block_scaled_fsdp
+from .models.base import Model
 from .optimizer.accumulation import (
     configure_gradient_accumulation,
     full_fine_tuning,
@@ -34,7 +35,7 @@ def _expert_banks(model: nn.Module) -> tuple[nn.Module, ...]:
 
 
 def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]:
-    """Keep host tables and parameters managed by Loom's reducer outside FSDP."""
+    """Return the parameters that should stay outside FSDP."""
     # FSDP packs only non-None gradients. Every rank must pack the same tensors
     # even if different adapters or individual experts were active on each rank.
     multi = (
@@ -44,6 +45,12 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     local = {
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
+    # The root group would keep the full head alongside its shard throughout
+    # the decoder. Replicate frozen weights to avoid both all-gathers.
+    if isinstance(model, Model):
+        head = model.lm_head.get_parameter("weight")
+        if not head.requires_grad:
+            local.add(head)
     # FSDP2 requires one original dtype per trainable reduction group. Keep
     # small FP32 decay and norm vectors replicated beside BF16 projections.
     if any(
@@ -153,7 +160,7 @@ def _shard_experts(
 def shard_model(
     model: nn.Module, layout: Parallelism, *, defer_replica_sync: bool = False
 ) -> None:
-    """Shard expert banks, decoder blocks and the remaining root parameters."""
+    """Shard the input embedding, expert banks, decoder blocks and root parameters."""
     if not dist.is_initialized():
         raise ValueError("FSDP requires an initialized torch.distributed process group")
     layout.validate_runtime(dist.get_world_size())
@@ -185,6 +192,20 @@ def shard_model(
     if full_fine_tuning(model):
         replicas = mesh.get_group("replicate") if mesh.ndim == 2 else None
         configure_gradient_accumulation(model, ignored, replicas)
+    if isinstance(model, Model):
+        embedding = model.input_embedding()
+        if (
+            embedding is not None
+            and embedding.weight not in ignored
+            and embedding.weight is not model.lm_head.weight
+        ):
+            # Input embeddings can be large. In the root FSDP parameter group,
+            # the full table stays in memory throughout the decoder. Shard it
+            # separately so we can free it right after lookup.
+            _shard_unit(embedding, mesh, ignored)
+            assert isinstance(embedding, FSDPModule)
+            # Embedding backward only needs the token IDs and output gradients.
+            embedding.set_unshard_in_backward(False)
     for bank in banks:
         prepare = getattr(bank, "prepare_for_fsdp", None)
         if prepare is not None and any(

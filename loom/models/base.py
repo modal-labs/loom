@@ -178,6 +178,10 @@ class Model(nn.Module, ABC):
     supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
 
+    def input_embedding(self) -> nn.Embedding | None:
+        """Return the token lookup called as a module on every rank before the decoder."""
+        return None
+
     def convert_hf_weight(self, name: str, value: Tensor) -> Tensor:
         """Swap between Loom and Transformers weight layouts on import or export."""
         return value

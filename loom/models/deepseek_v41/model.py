@@ -126,6 +126,9 @@ class DeepseekV41(RoutedModel):
             for part in ("weight", "scale")
         )
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.embed
+
     def decoder_layers(self) -> LayerSequence[Layer]:
         return cast(LayerSequence[Layer], self.layers)
 

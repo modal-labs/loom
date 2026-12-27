@@ -90,6 +90,9 @@ class GptOss(RoutedModel):
     def backbone(self) -> GptOssBackbone:
         return self.model
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.model.embed_tokens
+
     def decoder_layers(self) -> Sequence[PreNormLayer[MLP]]:
         return self.model.layers
 

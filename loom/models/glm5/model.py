@@ -207,6 +207,9 @@ class Glm5(RoutedModel):
     def backbone(self) -> Decoder:
         return cast(Decoder, getattr(self.model, "language_model", self.model))
 
+    def input_embedding(self) -> nn.Embedding:
+        return self.backbone.embed_tokens
+
     def decoder_layers(self) -> Sequence[Layer]:
         return cast(Sequence[Layer], self.backbone.layers)
 
