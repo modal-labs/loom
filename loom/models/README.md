@@ -28,7 +28,7 @@ Hugging Face revision.
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
 | [Amazon Ergo](ergo/) | `ergo` | 1,048,576 | Text |  |
 
-On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
+On supported models, use `--lora-rank 0` for full fine-tuning. AdamW is the default optimizer.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
 
 **Context parallelism (CP)** splits each document into mirrored chunks. Loom
@@ -122,14 +122,16 @@ gradients on Blackwell. Hopper decodes each projection to BF16.
 
 ### GPT-OSS full fine-tuning
 
-These runs use pretrained weights, `--lora-rank 0`, `--training-precision mxfp8`
-and `--activation-checkpointing layer_offload`. Each step trains on the same
-1,047,068 ShareGPT tokens.
+Each step trains on 1,047,068 ShareGPT tokens with pretrained weights, `--lora-rank 0`, `--training-precision mxfp8`, `--activation-checkpointing layer_offload` and `--moe-cuda-graph-max-tokens 0`. All runs accumulate and reduce gradients in FP32.
 
-| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 172.2 / 179.3 | 36.38% | 29,048 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | 234.2 / 248.2 | 31.55% | 17,487 |
+| Model | GPUs | Parallelism | Batch / context | Optimizer | Peak HBM (GiB) | MFU | Tokens/s/GPU |
+| --- | --- | --- | ---: | --- | ---: | ---: | ---: |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | AdamW | 183.4 / 191.5 | 35.92% | 28,685 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW | 251.9 / 262.8 | 28.24% | 15,654 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW (BF16 moments) | 197.5 / 215.0 | 29.43% | 16,313 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | MuonAdamW | 198.0 / 215.1 | 25.98% | 14,401 |
+
+AdamW uses FP32 moments by default. Use `--optimizer-moment-dtype bf16` for stochastically rounded BF16 moments or `--optimizer muon` for MuonAdamW with FP32 state.
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
@@ -187,16 +189,15 @@ The frozen n-gram table uses **38.15 GiB of pinned memory per host**.
 
 Full fine-tuning keeps the n-gram table and the attention indexer frozen.
 
-These runs use BF16 training with pretrained weights, EP1, `--lora-rank 0`
-and `preact_mxfp8`. Each step trains on 524,288 synthetic tokens.
+These runs use pretrained weights, EP1, `--lora-rank 0` and `--activation-checkpointing preact_mxfp8`. Compute is BF16. Gradients and AdamW moments are FP32. Each step trains on 524,288 synthetic tokens.
 
 | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 8× B300 | CP1 FSDP8 | 32K / 32K | 238.4 / 247.0 | 18.69% | 19,893 |
-| 8× B300 | CP2 FSDP8 | 64K / 64K | 239.9 / 248.2 | 18.07% | 19,173 |
-| 8× B300 | CP4 FSDP8 | 136K / 63K | 251.2 / 259.5 | 17.80% | 18,911 |
-| 8× B300 | CP8 FSDP8 | 256K / 63K | 244.4 / 252.8 | 17.28% | 18,360 |
-| 8× B300 | CP8 FSDP8 | 256K / 256K | 248.6 / 258.2 | 15.20% | 15,930 |
+| 8× B300 | CP1 FSDP8 | 32K / 32K | 225.7 / 234.5 | 19.24% | 20,470 |
+| 8× B300 | CP2 FSDP8 | 64K / 64K | 227.1 / 236.7 | 19.39% | 20,582 |
+| 8× B300 | CP4 FSDP8 | 136K / 63K | 237.2 / 247.2 | 18.70% | 19,868 |
+| 8× B300 | CP8 FSDP8 | 256K / 63K | 231.6 / 240.2 | 18.25% | 19,382 |
+| 8× B300 | CP8 FSDP8 | 256K / 256K | 235.7 / 245.7 | 16.18% | 16,961 |
 
 The two 63K context runs pack ten documents of lengths
 `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that order.
