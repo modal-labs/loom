@@ -30,6 +30,7 @@ from .optimizer.adam import (
     fresh_optimizer,
     validate_checkpoint_optimizer,
 )
+from .optimizer.muon import MuonAdamW
 from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
 from .parallelism import expert_shards
 
@@ -38,19 +39,20 @@ from .parallelism import expert_shards
 class TrainingState:
     """Pass {"train": TrainingState(...)} to DCP save/load on every rank.
 
-    Supports PyTorch and Loom AdamW. To resume an older mixed-adapter
-    checkpoint with absent moment keys, load into a fresh optimizer with
-    DefaultLoadPlanner(allow_partial_load=True).
+    Supports PyTorch AdamW, Loom AdamW, and Loom MuonAdamW. To resume an
+    older mixed-adapter checkpoint with absent moment keys, load into a fresh
+    optimizer with DefaultLoadPlanner(allow_partial_load=True).
     """
 
     model: nn.Module
-    optimizer: torch.optim.AdamW
+    optimizer: torch.optim.Optimizer
     step: int = 0
 
     def __post_init__(self) -> None:
-        validate_checkpoint_optimizer(self.optimizer)
+        if type(self.optimizer) is not MuonAdamW:
+            validate_checkpoint_optimizer(self.optimizer)
 
-    def _adam_template(self, *, moments: bool) -> torch.optim.AdamW:
+    def _optimizer_template(self, *, moments: bool) -> torch.optim.Optimizer:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
         if moments and isinstance(self.optimizer, AdamW):
@@ -229,7 +231,7 @@ class TrainingState:
     def state_dict(self) -> dict:
         # Keep the same schema when DCP reshards between plain and FSDP models,
         # even before the first update or when a rank has unused parameters.
-        opt = self._adam_template(moments=True)
+        opt = self._optimizer_template(moments=True)
         masters = {}
         for name, param, shard in self._masters():
             master = opt.state[param].pop("master")
@@ -365,7 +367,7 @@ class TrainingState:
 
         if saved is None:
             return
-        opt = self._adam_template(moments=False)
+        opt = self._optimizer_template(moments=False)
         set_optimizer_state_dict(
             self.model,
             opt,

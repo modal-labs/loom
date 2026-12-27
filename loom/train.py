@@ -312,7 +312,7 @@ class Trainer:
         self._broadcast_buffers = broadcast_buffers
         self._active = False
         self._group: dist.ProcessGroup | None = None
-        self._optimizer: torch.optim.AdamW | None = None
+        self._optimizer: torch.optim.Optimizer | None = None
         self._writer: AdapterWriter | None = None
         self.context_group: dist.ProcessGroup | None = None
         self._owns_context_group = False
@@ -409,7 +409,7 @@ class Trainer:
     def _from_prepared(
         cls,
         model: nn.Module,
-        optimizer: torch.optim.AdamW | None,
+        optimizer: torch.optim.Optimizer | None,
         *,
         context_group: dist.ProcessGroup | None = None,
     ) -> Self:
@@ -423,7 +423,7 @@ class Trainer:
         trainer._bind(optimizer)
         return trainer
 
-    def _bind(self, optimizer: torch.optim.AdamW | None) -> None:
+    def _bind(self, optimizer: torch.optim.Optimizer | None) -> None:
         from .adapters import parameters_by_slot
 
         self._group = _training_group(self.model)
@@ -446,7 +446,7 @@ class Trainer:
         self._active = True
 
     @property
-    def optimizer(self) -> torch.optim.AdamW:
+    def optimizer(self) -> torch.optim.Optimizer:
         if not self._active or self._optimizer is None:
             raise RuntimeError(
                 "An active training context with an optimizer is required"
@@ -957,7 +957,7 @@ def training_optimizer(
     parallelism: Parallelism | None = None,
     optimizer: OptimizerConfig = AdamWConfig(),
     offload_optimizer_state: float = 0.0,
-) -> tuple[nn.Module, torch.optim.AdamW]:
+) -> tuple[nn.Module, torch.optim.Optimizer]:
     """Shard or register replicas and initialize the requested optimizer."""
     if not isinstance(optimizer, OptimizerConfig):
         raise TypeError("optimizer must be an OptimizerConfig")
@@ -973,8 +973,8 @@ def training_optimizer(
 
 @contextmanager
 def temporary_update(
-    model: nn.Module, optimizer: torch.optim.AdamW
-) -> Generator[torch.optim.AdamW]:
+    model: nn.Module, optimizer: torch.optim.Optimizer
+) -> Generator[torch.optim.Optimizer]:
     """Run one warmup or trace step without changing weights, optimizer state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()

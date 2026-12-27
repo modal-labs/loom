@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import batched
 
 import torch
@@ -11,6 +11,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from .adam import AdamW
 from .sharding import OptimizerShard, buckets
 
 
@@ -147,41 +148,84 @@ def _exchange(x: Tensor, group: dist.ProcessGroup) -> Tensor:
     return x
 
 
-def muon_update(
-    params: list[Tensor],
-    weights: list[Tensor],
-    grads: list[Tensor],
-    momenta: list[Tensor],
-    shards: dict[Tensor, OptimizerShard] | None,
-    *,
-    gate_up: bool,
-    lr: float,
-    weight_decay: float,
-) -> None:
-    """Update the owned FP32 shards. Only orthogonalization uses BF16."""
-    torch._foreach_lerp_(momenta, grads, 1 - 0.95)
-    first = params[0]
-    if isinstance(first, DTensor) and _even_rows(first, shards):
-        directions = torch.stack(
-            [
-                grad.lerp(buf, 0.95).bfloat16()
-                for grad, buf in zip(grads, momenta, strict=True)
-            ]
-        )
-        updates = _exchange(directions, first.device_mesh.get_group())
-        scale = 0.2 * math.sqrt(max(first.shape))
-        torch._foreach_mul_(weights, 1 - lr * weight_decay)
-        torch._foreach_add_(weights, updates.unbind(), alpha=-lr * scale)
-        return
+class MuonAdamW(AdamW):
+    """Apply Muon to hidden matrices and AdamW to other full fine-tuning groups.
 
-    for p, weight, grad, buf in zip(params, weights, grads, momenta, strict=True):
-        shard = shards.get(p) if shards else None
-        owner = shard.parameter(p) if shard else p
-        x = grad.lerp(buf, 0.95).bfloat16()
-        update = _local_direction(x, owner, gate_up)
-        rows, cols = p.shape[-2:]
-        if gate_up:
-            rows //= 2
-        # Moonlight RMS matching uses the logical shape, not the local shard.
-        scale = 0.2 * math.sqrt(max(rows, cols))
-        weight.mul_(1 - lr * weight_decay).add_(update, alpha=-lr * scale)
+    Use MuonAdamWConfig.build to partition a model into these groups. Both
+    update rules share the same FP32 master, offload and checkpoint machinery.
+    """
+
+    def __init__(
+        self,
+        groups: list[dict],
+        *,
+        lr: float = 1e-3,
+        weight_decay: float = 0.01,
+        fused: bool = False,
+        offload_optimizer_state: float = 0.0,
+        shards: dict[Tensor, OptimizerShard] | None = None,
+    ) -> None:
+        if any(group.get("muon") not in ("", "matrix", "gate_up") for group in groups):
+            raise ValueError("Expected parameter groups from MuonAdamWConfig.build")
+        super().__init__(
+            groups,
+            lr=lr,
+            weight_decay=weight_decay,
+            fused=fused,
+            foreach=False,
+            offload_optimizer_state=offload_optimizer_state,
+            shards=shards,
+        )
+
+    def _buckets(
+        self, group: dict, params: list[Tensor]
+    ) -> Iterator[tuple[dist.ProcessGroup | None, list[Tensor]]]:
+        if group["muon"]:
+            return muon_buckets(params, self.shards)
+        return super()._buckets(group, params)
+
+    def _step_group(
+        self,
+        group: dict,
+        params: list[Tensor],
+        weights: list[Tensor],
+        grads: list[Tensor],
+        steps: list[Tensor],
+        stage: Callable[[str], list[Tensor]],
+    ) -> None:
+        if not group["muon"]:
+            return super()._step_group(group, params, weights, grads, steps, stage)
+
+        if self.gradient_multiplier is not None:
+            torch._foreach_mul_(grads, self.gradient_multiplier)
+        momenta = stage("momentum_buffer")
+        torch._foreach_add_(steps, 1)
+        gate_up = group["muon"] == "gate_up"
+        lr, weight_decay = group["lr"], group["weight_decay"]
+        shards = self.shards
+        torch._foreach_lerp_(momenta, grads, 1 - 0.95)
+        first = params[0]
+        if isinstance(first, DTensor) and _even_rows(first, shards):
+            directions = torch.stack(
+                [
+                    grad.lerp(buf, 0.95).bfloat16()
+                    for grad, buf in zip(grads, momenta, strict=True)
+                ]
+            )
+            updates = _exchange(directions, first.device_mesh.get_group())
+            scale = 0.2 * math.sqrt(max(first.shape))
+            torch._foreach_mul_(weights, 1 - lr * weight_decay)
+            torch._foreach_add_(weights, updates.unbind(), alpha=-lr * scale)
+            return
+
+        for p, weight, grad, buf in zip(params, weights, grads, momenta, strict=True):
+            shard = shards.get(p) if shards else None
+            owner = shard.parameter(p) if shard else p
+            x = grad.lerp(buf, 0.95).bfloat16()
+            update = _local_direction(x, owner, gate_up)
+            rows, cols = p.shape[-2:]
+            if gate_up:
+                rows //= 2
+            # Moonlight RMS matching uses the logical shape, not the local shard.
+            scale = 0.2 * math.sqrt(max(rows, cols))
+            weight.mul_(1 - lr * weight_decay).add_(update, alpha=-lr * scale)
