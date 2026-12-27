@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from .kernels.rounding import RoundingKey
     from .layers.lora_config import LoRAConfig
     from .loss import LossChunk, MicrobatchResult
-    from .optimizer import AdamWConfig, MuonAdamWConfig
+    from .optimizer import AdamWConfig, MuonAdamWConfig, OptimizerConfig
     from .train import LossReduction, Trainer, TrainingConfig
 
 __all__ = [
@@ -48,6 +48,7 @@ __all__ = [
     "Microbatch",
     "MicrobatchResult",
     "MuonAdamWConfig",
+    "OptimizerConfig",
     "Trainer",
     "TrainingConfig",
     "Parallelism",
@@ -68,6 +69,7 @@ _LAZY_EXPORTS = {
     "Microbatch": "engine",
     "MicrobatchResult": "loss",
     "MuonAdamWConfig": "optimizer",
+    "OptimizerConfig": "optimizer",
     "RoundingKey": "kernels.rounding",
     "Trainer": "train",
     "TrainingConfig": "train",

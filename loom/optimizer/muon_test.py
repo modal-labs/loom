@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from loom import MuonAdamWConfig
+from loom import AdamWConfig, DType, MuonAdamWConfig, OptimizerConfig, TrainingConfig
 from loom.layers.linear import LoRALinear
 from loom.models.moe import ExpertBank
 from loom.train import training_optimizer
@@ -97,6 +97,23 @@ def test_muon_updates_each_expert_and_projection_independently() -> None:
         masters = split(opt.state[gate_up]["master"], opt.state[down]["master"])
         for p, master, q in zip(split(gate_up, down), masters, matrices, strict=True):
             _check_muon_weight(p, master, q)
+
+
+@pytest.mark.parametrize(
+    ("config", "lora"),
+    [
+        (AdamWConfig(), True),
+        (AdamWConfig(moment_dtype=DType.BF16), False),
+        (MuonAdamWConfig(), False),
+    ],
+)
+def test_optimizer_config_build(config: OptimizerConfig, lora: bool) -> None:
+    assert TrainingConfig(optimizer=config).optimizer.supports_lora() is lora
+    model = nn.Linear(4, 6, dtype=torch.bfloat16)
+    opt = config.build(model, lr=0.01)
+    model(torch.ones(1, 4, dtype=torch.bfloat16)).sum().backward()
+    opt.step()
+    assert opt.state[model.weight]["step"] == 1
 
 
 def test_muon_rejects_lora() -> None:
