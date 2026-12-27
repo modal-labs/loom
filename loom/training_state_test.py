@@ -461,11 +461,14 @@ def _fsdp_resume(rank: int, root: Path) -> None:
         assert resumed.step == 1
         for job in (original, resumed):
             train_step(job.model, job.optimizer, batch)
-        for a, b in zip(
-            original.model.parameters(), resumed.model.parameters(), strict=True
-        ):
-            assert isinstance(a, DTensor) and isinstance(b, DTensor)
-            torch.testing.assert_close(a.to_local(), b.to_local(), rtol=0, atol=0)
+        for name, a in original.model.named_parameters():
+            b = resumed.model.get_parameter(name)
+            if name == "lm_head.weight":
+                assert not isinstance(a, DTensor) and not isinstance(b, DTensor)
+            else:
+                assert isinstance(a, DTensor) and isinstance(b, DTensor)
+                a, b = a.to_local(), b.to_local()
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 

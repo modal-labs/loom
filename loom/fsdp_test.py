@@ -91,11 +91,16 @@ def _input_embedding(rank: int, root: Path) -> None:
             if tied:
                 model.backbone.config.tie_word_embeddings = True
                 model.tie_weights()
+            head = model.lm_head.weight
             layout.configure_fsdp(model)
             embedding = model.input_embedding()
             separate = not tied
             assert isinstance(embedding, FSDPModule) == separate
-            assert isinstance(embedding.weight, DTensor)
+            if lora_rank:
+                assert model.lm_head.weight is head
+            else:
+                assert isinstance(model.lm_head.weight, DTensor)
+            assert isinstance(embedding.weight, DTensor) == (separate or not lora_rank)
             assert (embedding.weight is model.lm_head.weight) == tied
 
             def check_resharded(_module: torch.nn.Module, _args: tuple) -> None:

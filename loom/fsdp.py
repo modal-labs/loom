@@ -35,7 +35,7 @@ def _expert_banks(model: nn.Module) -> tuple[nn.Module, ...]:
 
 
 def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]:
-    """Keep host tables and parameters managed by Loom's reducer outside FSDP."""
+    """Return the parameters that should stay outside FSDP."""
     # FSDP packs only non-None gradients. Every rank must pack the same tensors
     # even if different adapters or individual experts were active on each rank.
     multi = (
@@ -45,6 +45,12 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     local = {
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
+    # The root group would keep the full head alongside its shard throughout
+    # the decoder. Replicate frozen weights to avoid both all-gathers.
+    if isinstance(model, Model):
+        head = model.lm_head.get_parameter("weight")
+        if not head.requires_grad:
+            local.add(head)
     # FSDP2 requires one original dtype per trainable reduction group. Keep
     # small FP32 decay and norm vectors replicated beside BF16 projections.
     if any(
