@@ -21,7 +21,7 @@ from .base import Model
 if TYPE_CHECKING:
     from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
-    from ..optimizer.adam import MasterAdamW
+    from ..optimizer.adam import AdamW
 
 
 def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
@@ -112,7 +112,7 @@ def _rank_major_gather(group: FSDPParamGroup) -> None:
     group._all_gather_output_fn = gather
 
 
-def _can_pack(p: Tensor, optimizer: MasterAdamW) -> bool:
+def _can_pack(p: Tensor, optimizer: AdamW) -> bool:
     # Only independent full tiles may be quantized on different ranks.
     if isinstance(p, DTensor):
         placement = p.placements[-1]
@@ -131,7 +131,7 @@ def _can_pack(p: Tensor, optimizer: MasterAdamW) -> bool:
 
 
 @torch.no_grad()
-def pack_training_weights(model: nn.Module, optimizer: MasterAdamW) -> None:
+def pack_training_weights(model: nn.Module, optimizer: AdamW) -> None:
     """Replace trainable compute leaves once the exact FP32 owners are known."""
     groups = [
         group

@@ -18,15 +18,15 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
-from torch.optim import Adam, AdamW
+from torch.optim import Adam
+from torch.optim import AdamW as TorchAdamW
 
 from .block_scaled_tensor import MXFP8Parameter, _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
-from .numerics import DType
 from .optimizer.accumulation import full_fine_tuning
-from .optimizer.adam import MasterAdamW, adam_state, fresh_optimizer
+from .optimizer.adam import AdamW, adam_state, fresh_optimizer
 from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
 from .parallelism import expert_shards
 
@@ -47,16 +47,16 @@ class TrainingState:
     def __post_init__(self) -> None:
         # Subclasses can use additional per-parameter state. Never let DCP
         # discover an unknown schema by stepping the live optimizer.
-        if type(self.optimizer) not in (Adam, AdamW, MasterAdamW):
+        if type(self.optimizer) not in (Adam, TorchAdamW, AdamW):
             raise TypeError(
-                "TrainingState supports torch.optim.Adam, AdamW and Loom MasterAdamW "
+                "TrainingState supports torch.optim.Adam, AdamW and Loom AdamW "
                 f"only, got {type(self.optimizer).__qualname__}"
             )
 
     def _adam_template(self, *, moments: bool) -> Adam:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
-        if moments and isinstance(self.optimizer, MasterAdamW):
+        if moments and isinstance(self.optimizer, AdamW):
             # DCP reads pinned state directly, outside the CUDA streams.
             self.optimizer.synchronize_offload()
         shadow = fresh_optimizer(self.optimizer)
@@ -75,11 +75,11 @@ class TrainingState:
 
                 # Preserve the optimizer's sharding on load, including when
                 # the destination for every FP32 state tensor is on the host.
-                offload = isinstance(shadow, MasterAdamW) and param in shadow.offloaded
-                master = isinstance(shadow, MasterAdamW) and shadow.needs_master(param)
+                offload = isinstance(shadow, AdamW) and param in shadow.offloaded
+                master = isinstance(shadow, AdamW) and shadow.needs_master(param)
                 host_master = offload and shadow.offload_master
                 initial = None
-                if isinstance(shadow, MasterAdamW):
+                if isinstance(shadow, AdamW):
                     initial = shadow.initial_masters.get(param)
                     param = shadow.state_parameter(param)
                 device = (
@@ -95,9 +95,7 @@ class TrainingState:
                         initial_master=initial,
                         staging=device,
                         offload_optimizer_state=offload,
-                        moment_dtype=shadow.moment_dtype
-                        if isinstance(shadow, MasterAdamW)
-                        else DType.FP32,
+                        moment_dtype=getattr(shadow, "moment_dtype", None),
                     )
                 )
         return shadow
@@ -190,7 +188,7 @@ class TrainingState:
                 continue
             owner = value
             weight = value
-            if isinstance(self.optimizer, MasterAdamW) and (
+            if isinstance(self.optimizer, AdamW) and (
                 name in moments or isinstance(local(value), MXFP8Parameter)
             ):
                 owner = self.optimizer.state_parameter(value)
@@ -208,7 +206,7 @@ class TrainingState:
 
     def _masters(self) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None]]:
         opt = self.optimizer
-        if not isinstance(opt, MasterAdamW) or not full_fine_tuning(self.model):
+        if not isinstance(opt, AdamW) or not full_fine_tuning(self.model):
             return
         trained = {p for group in opt.param_groups for p in group["params"]}
         shards = opt.shards or {}
@@ -253,7 +251,7 @@ class TrainingState:
     def model_state_dict(self) -> dict:
         """DCP destination for a weights-only load, with no Adam allocations."""
         weights = get_model_state_dict(self.model)
-        if isinstance(self.optimizer, MasterAdamW):
+        if isinstance(self.optimizer, AdamW):
             self.optimizer.synchronize_offload()
             for name, param, _ in self._masters():
                 if isinstance(local(param), MXFP8Parameter):
@@ -349,7 +347,7 @@ class TrainingState:
             if name in active:
                 active[name]["master"] = master
             elif isinstance(local(weight), MXFP8Parameter):
-                assert isinstance(self.optimizer, MasterAdamW)
+                assert isinstance(self.optimizer, AdamW)
                 entry = self.optimizer.state.get(param)
                 owner = (
                     entry["master"] if entry else self.optimizer.initial_masters[param]

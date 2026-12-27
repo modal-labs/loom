@@ -8,9 +8,10 @@ from ..numerics import DType
 
 
 @dataclass(frozen=True, kw_only=True)
-class AdamW:
+class AdamWConfig:
     """AdamW with FP32 updates and optional stochastically rounded BF16 moments."""
 
+    name = "AdamW"
     moment_dtype: DType = DType.FP32
 
     def __post_init__(self) -> None:
@@ -20,11 +21,13 @@ class AdamW:
 
 
 @dataclass(frozen=True, kw_only=True)
-class MuonAdamW:
+class MuonAdamWConfig:
     """RMS-matched Muon for hidden matrices and AdamW for all other weights.
 
     Full fine-tuning only. Both updates use one learning rate and FP32 state.
     """
+
+    name = "MuonAdamW"
 
 
 def validate_offload_fraction(value: float) -> float:

@@ -19,7 +19,7 @@ from . import IGNORE_INDEX
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
 from .kernels.rounding import RoundingKey, bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
-from .optimizer.adam import MasterAdamW
+from .optimizer.adam import AdamW
 from .optimizer.sharding import OptimizerShard, reduce_scatter_gradients
 from .parallelism import (
     ContextShard,
@@ -220,7 +220,7 @@ def _reduce_and_clip(
     replicas = _training_group(model)
     full = (
         optimizer
-        if isinstance(optimizer, MasterAdamW) and optimizer.shards is not None
+        if isinstance(optimizer, AdamW) and optimizer.shards is not None
         else None
     )
     shards = (full.shards if full is not None else None) or {}
