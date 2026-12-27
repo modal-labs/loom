@@ -121,7 +121,7 @@ def adamw(
     maxima: list[Tensor] | None,
     found_inf: Tensor | None,
 ) -> None:
-    """Apply one update per leaf, batching similar-sized contiguous leaves."""
+    """Batch small contiguous tensors into one AdamW launch per bucket."""
     device = weights[0].device
     scale = 1.0 if scale is None else scale
     block = 1024
@@ -168,7 +168,7 @@ def adamw(
     # Step pointers and gradients may change every step. Build the table
     # from the current bucket and keep the strided path allocation-free.
     with torch.cuda.device(device):
-        batches: dict[int, list[int]] = {}
+        indices = []
         batchable = len(weights) > 1 and maxima is None and not group["capturable"]
         for i, w in enumerate(weights):
             n = w.numel()
@@ -186,31 +186,29 @@ def adamw(
                 and ms[i].is_contiguous()
                 and vs[i].is_contiguous()
             ):
-                batches.setdefault((n - 1).bit_length(), []).append(i)
+                indices.append(i)
             else:
                 launch(i)
-        for bits, indices in batches.items():
-            # CUDA grid.y is bounded at 65535 rows.
-            for chunk in batched(indices, 65535):
-                if len(chunk) == 1:
-                    launch(chunk[0])
-                    continue
-                rows = []
-                for i in chunk:
-                    key, offset, _ = draws[i] or (0, 0, ())
-                    rows.append(
-                        (
-                            weights[i].data_ptr(),
-                            grads[i].data_ptr(),
-                            ms[i].data_ptr(),
-                            vs[i].data_ptr(),
-                            steps[i].data_ptr(),
-                            weights[i].numel(),
-                            key,
-                            offset,
-                        )
+        # CUDA grid.y is bounded at 65535 rows. Each row masks its own tail.
+        for chunk in batched(indices, 65535):
+            if len(chunk) == 1:
+                launch(chunk[0])
+                continue
+            rows = []
+            for i in chunk:
+                key, offset, _ = draws[i] or (0, 0, ())
+                rows.append(
+                    (
+                        weights[i].data_ptr(),
+                        grads[i].data_ptr(),
+                        ms[i].data_ptr(),
+                        vs[i].data_ptr(),
+                        steps[i].data_ptr(),
+                        weights[i].numel(),
+                        key,
+                        offset,
                     )
-                table = torch.tensor(
-                    rows, dtype=torch.int64, device="cpu", pin_memory=True
                 )
-                launch(chunk[0], table.to(device, non_blocking=True), 1 << bits)
+            size = max(row[5] for row in rows)
+            table = torch.tensor(rows, dtype=torch.int64, device="cpu", pin_memory=True)
+            launch(chunk[0], table.to(device, non_blocking=True), size)
