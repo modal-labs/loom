@@ -174,10 +174,12 @@ def expert_activation(
         if rank % 8:
             down_a = F.pad(down_a, (0, 0, 0, -rank % 8))
     if squared:
-        from ..activation.relu2 import clamped_relu2, relu2
+        from ..activation.relu2 import ReLU2Mode, relu2
 
-        activate = relu2 if activation == "relu2" else clamped_relu2
-        act, low = activate(pre, save_preactivation, down_a=down_a, ends=ends, up=up)
+        mode = ReLU2Mode.PLAIN if activation == "relu2" else ReLU2Mode.TANH_ROUND
+        act, low = relu2(
+            pre, save_preactivation, mode=mode, down_a=down_a, ends=ends, up=up
+        )
     else:
         if save_preactivation not in (DType.MXFP8, DType.BF16):
             raise ValueError("saved gate/up preactivations require BF16 or MXFP8")

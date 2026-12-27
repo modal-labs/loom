@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from functools import partial
+from enum import StrEnum
 
 import torch
 import triton
@@ -18,6 +18,12 @@ from .gated import _decode_blocks
 from .gated_mxfp8_backward import _save_preact_mxfp8
 
 
+class ReLU2Mode(StrEnum):
+    PLAIN = "plain"  # relu(x) ** 2
+    TANH = "tanh"  # Apply 16 * tanh(x / 16) in FP32 before ReLU²
+    TANH_ROUND = "tanh_round"  # Also round to the input dtype (BF16) before ReLU²
+
+
 @triton.jit
 def _relu2(
     X: tl.tensor,
@@ -28,7 +34,7 @@ def _relu2(
     Delta: tl.tensor,
     Replay: tl.tensor,
     size: tl.tensor,
-    ROUND_CLAMP: tl.constexpr,
+    MODE: tl.constexpr,
     TILE: tl.constexpr,
 ) -> None:
     base = tl.program_id(0).to(tl.int64) * TILE
@@ -49,11 +55,11 @@ def _relu2(
             block = base // 32 + tl.arange(0, TILE // 32)
             exponent = tl.load(Scales + block, block < size // 32, 0).to(tl.int32)
             x = _decode_blocks(x.reshape(TILE // 32, 32), exponent).reshape(TILE)
-    if ROUND_CLAMP is not None:
+    if MODE != "plain":
         t = libdevice.tanh(x * (1.0 / 16.0))
         x = t * 16.0
     clamped = tl.maximum(0.0, x, tl.PropagateNan.ALL)
-    if ROUND_CLAMP:
+    if MODE == "tanh_round":
         clamped = clamped.to(tl.bfloat16).to(tl.float32)
     if Grad is None:
         tl.store(Y + i, clamped * clamped, valid)
@@ -62,7 +68,7 @@ def _relu2(
         if Delta is not None:
             dy += tl.load(Delta + i, valid, 0)
         dx = dy.to(tl.float32) * (2.0 * clamped)
-        if ROUND_CLAMP is not None:
+        if MODE != "plain":
             dx *= 1.0 - t * t
         tl.store(Y + i, dx, valid)
         if Replay is not None:
@@ -70,7 +76,7 @@ def _relu2(
 
 
 class _Context(FunctionCtx[Tensor, Tensor | None, Tensor | None, Tensor | None]):
-    round_clamp: bool | None
+    mode: ReLU2Mode
 
 
 class _ReLU2(Function):
@@ -80,13 +86,13 @@ class _ReLU2(Function):
     def forward(
         ctx: _Context,
         x: Tensor,
-        round_clamp: bool | None,
+        mode: ReLU2Mode,
         save: DType | None,
         down_a: Tensor | None,
         ends: Tensor | None,
         up: Tensor | None,
     ) -> tuple[Tensor, Tensor | None]:
-        ctx.round_clamp = round_clamp
+        ctx.mode = mode
         saved, scales = x, None
         if save == DType.MXFP8:
             if x.size(1) % 32:
@@ -107,7 +113,7 @@ class _ReLU2(Function):
                 up,
                 None,
                 x.numel(),
-                round_clamp,
+                mode.value,
                 tile,
                 num_warps=2 if scales is not None else 4,
             )
@@ -142,7 +148,7 @@ class _ReLU2(Function):
                 delta,
                 replay,
                 dy.numel(),
-                ctx.round_clamp,
+                ctx.mode.value,
                 1024,
             )
         if replay is not None:
@@ -159,18 +165,20 @@ def relu2(
     x: Tensor,
     save: DType | None,
     *,
-    round_clamp: bool | None = None,
+    mode: ReLU2Mode = ReLU2Mode.PLAIN,
     down_a: Tensor | None = None,
     ends: Tensor | None = None,
     up: Tensor | None = None,
 ) -> tuple[Tensor, Tensor | None]:
-    """Skip the clamp for None, or apply it with optional projection rounding."""
+    """Apply squared ReLU, optionally clamping the projection before squaring."""
     if not x.is_cuda or x.dtype != torch.bfloat16 or not x.numel():
         if up is not None:
             x = x + up
-        clamped = x if round_clamp is None else 16 * torch.tanh(x.float() / 16)
-        if round_clamp:
-            clamped = clamped.to(x.dtype)
+        clamped = x
+        if mode is not ReLU2Mode.PLAIN:
+            clamped = 16 * torch.tanh(x.float() / 16)
+            if mode is ReLU2Mode.TANH_ROUND:
+                clamped = clamped.to(x.dtype)
         y = clamped.relu().square().to(x.dtype)
         low = None
         if down_a is not None:
@@ -182,7 +190,4 @@ def relu2(
         if up.shape != x.shape or up.device != x.device or up.dtype != x.dtype:
             raise ValueError("up residual must match the projection")
         up = up.contiguous()
-    return _ReLU2.apply(x.contiguous(), round_clamp, save, down_a, ends, up)
-
-
-clamped_relu2 = partial(relu2, round_clamp=True)
+    return _ReLU2.apply(x.contiguous(), mode, save, down_a, ends, up)

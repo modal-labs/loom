@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor, nn
 
-from loom.kernels.activation.relu2 import clamped_relu2
+from loom.kernels.activation.relu2 import ReLU2Mode, relu2
 from loom.kernels.moe.routing.router import sigmoid_topk
 from loom.layers.linear import Linear, bf16_adapters
 from loom.layers.moe_config import MoEActivation
@@ -28,10 +28,10 @@ class DenseMLP(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         pre = self.w1(x).reshape(-1, self.w1.out_features)
         factors = bf16_adapters(self.w2, pre.size(0)) if pre.is_cuda else None
-        act, low = clamped_relu2(
+        act, low = relu2(
             pre,
             self.save_preactivation,
-            round_clamp=False,
+            mode=ReLU2Mode.TANH,
             down_a=factors.a if factors else None,
             ends=factors.ends if factors else None,
         )

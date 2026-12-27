@@ -39,9 +39,7 @@ class ExpertOutputNorm(NamedTuple):
 
             # searchsorted returns the bank size for any unassigned tail rows.
             torch._assert_async(ends[-1] == outputs.size(0), "unassigned expert rows")
-            return FrozenExpertNorm.apply(
-                outputs.contiguous(), self.weight.contiguous(), experts, self.eps
-            )
+            return FrozenExpertNorm.apply(outputs, self.weight, experts, self.eps)
         norm = torch.nn.functional.rms_norm(
             outputs.float(), (outputs.size(1),), eps=self.eps
         )

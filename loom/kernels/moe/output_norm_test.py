@@ -19,7 +19,7 @@ def test_frozen_expert_norm(width: int) -> None:
     x = torch.randn(19, width, device="cuda", dtype=torch.bfloat16)
     x[0].zero_()
     x.requires_grad_()
-    dy = torch.randn_like(x)
+    dy = torch.randn(width, 19, device="cuda", dtype=x.dtype).T
     reference = torch.cat(
         [
             F.rms_norm(rows.float(), (width,), scale, norm.eps)
@@ -36,3 +36,7 @@ def test_frozen_expert_norm(width: int) -> None:
     assert torch.equal(dx[:8], torch.autograd.grad(alone, x, dy[:8])[0][:8])
     with pytest.raises(ValueError, match="one scale vector per expert"):
         norm(x[:8], ends[:2])
+    with pytest.raises(ValueError, match="contiguous"):
+        norm(dy, ends)
+    with pytest.raises(ValueError, match="contiguous"):
+        ExpertOutputNorm(weight[:1].expand_as(weight), norm.eps)(x, ends)

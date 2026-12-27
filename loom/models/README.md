@@ -390,46 +390,15 @@ LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::ma
 ## Amazon Ergo (experimental)
 
 The [Ergo preset](ergo/) loads [Amazon's MXFP4 checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/6c3135eb42c8ef2ae46eb693e1a503f57432ff26)
-for LoRA on Blackwell. Both tables use 8× B300 with CP8 EP8 FSDP8, all 64
-layers, rank-32 LoRA and AdamW. Peak HBM shows allocated / reserved memory
-per GPU. P is the training price in dollars per million tokens.
-
-### 256K context with pretrained weights
-
-Each step packs eight Project Gutenberg book excerpts totaling 1,036,740 tokens
-into five microbatches. The longest excerpt has 262,144 tokens. LoRA targets
-attention, dense and shared MLPs, routed experts and the output head. AdamW
-state stays on GPU. Results average two steps after one warmup.
-
-| Checkpointing | Microbatch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU | Revenue ($/GPU-hr) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `layer_offload` | 256K / 256K | 129.2 / 172.8 | 28.70% | 1,779 | 6.40 × P |
+for LoRA on Blackwell.
 
 ```bash
-LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
+LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model ergo --weights pretrained --cp 8 --ep 8 --fsdp 8 --lora-rank 32 \
     --token-file ergo-256k-data.npz --microbatch-tokens 262144 --head-chunk-size 4096 \
-    --activation-checkpointing layer_offload --offload-optimizer-state 0 --warmup 1 --steps 2
+    --activation-checkpointing layer_offload
 ```
 
 `layer_offload` uses 64 GiB of pinned host memory per GPU (512 GiB per node)
 for the FP32 layer inputs. Use `--activation-checkpointing layer` to keep
 these inputs on GPU.
-
-### Earlier benchmarks with synthetic weights and tokens
-
-These runs used two microbatches per step and averaged three steps after two
-warmups. Routing can differ with pretrained weights.
-
-| Checkpointing | Microbatch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU | Revenue ($/GPU-hr) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `preact_mxfp8` | 32K / 32K | 212.2 / 223.4 | 23.35% | 2,103 | 7.57 × P |
-| `layer` | 256K / 32K | 218.3 / 254.6 | 9.46% | 852 | 3.07 × P |
-| `layer_offload` | 256K / 32K | 157.2 / 210.9 | 20.83% | 1,876 | 6.76 × P |
-
-Each 256K microbatch contained eight 32K documents. The 32K tokens per GPU
-exceeded the 16K limit for MoE CUDA graphs. The `layer` run logged allocation
-retries on all eight GPUs. With `layer_offload`, Loom moved FP32 residuals to
-pinned host memory (up to 64 GiB per GPU) and logged no allocation retries.
-The 256K runs matched on loss and gradient norm at every timed step. They ran
-on different CPU hosts (Intel for `layer`, AMD for `layer_offload`).

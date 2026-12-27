@@ -1,4 +1,11 @@
-"""Per-expert RMSNorm before combining routes in token order."""
+"""Per-expert RMSNorm before combining routes in token order.
+
+Only a few models, such as Amazon Ergo, normalize each expert's output
+before mixing. Each expert has its own RMSNorm weight vector.
+
+    for i in range(num_rows):
+        y[i] = normalize(x[i]) * weight[expert_ids[i]]
+"""
 
 from __future__ import annotations
 
@@ -69,6 +76,12 @@ class FrozenExpertNorm(Function):
     def forward(
         ctx: _NormCtx, x: Tensor, weight: Tensor, experts: Tensor, eps: float
     ) -> Tensor:
+        if not (
+            x.is_contiguous() and weight.is_contiguous() and experts.is_contiguous()
+        ):
+            raise ValueError(
+                "expert RMSNorm requires contiguous outputs, weights and expert IDs"
+            )
         ctx.save_for_backward(x, weight, experts)
         ctx.eps = eps
         return _run(x, weight, experts, eps)
