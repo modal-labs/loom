@@ -2,6 +2,14 @@
 
 ## Latest
 
+### 0.4.1 (2026-12-27)
+
+- Loom now supports LoRA training for Amazon Ergo, measuring 29% MFU, 1,792
+  tokens/s/GPU on 8x B300 at 256K context.
+- We wrote our own deterministic sparse attention kernels and integrated
+  FlashTopK selection for GLM-5.3/5.4, DeepSeek V4.1, Kimi K3.1, Mistral 5, and
+  Qwen4. Most models get 10-23% improved throughput across LoRA and FFT.
+
 ### 0.4.0 (2026-12-25)
 
 This version removes about 4,000 lines of production code and improves numerics.
