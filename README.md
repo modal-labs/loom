@@ -2,11 +2,11 @@
 
 Loom is a fast, lightweight training engine for LLM post-training.
 
-It supports supervised fine-tuning and reinforcement learning for large MoE models. Loom is designed around native precision, bitwise determinism, batch-invariance, and efficient multi-LoRA. It's simple and fast from experiment to production.
+It supports supervised fine-tuning and reinforcement learning for large MoE models. Loom is designed around efficient multi-LoRA, native precision, bitwise determinism, and batch invariance. It's simple and fast from experiment to production.
 
 <p align="center">
   <a href=".github/assets/loom-training-performance-mfu.png" title="View the full chart with model FLOP utilization (MFU)">
-    <img src=".github/assets/loom-training-performance.png" width="840" alt="Loom achieved 1.20× to 9.55× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.">
+    <img src=".github/assets/loom-training-performance.png" width="840" alt="Loom achieved 1.22× to 10.24× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.">
   </a><br>
   <sup><em>Performance comparison of Loom with Megatron. See the <a href="loom/models/README.md">models page</a> for a full list of supported models.</em></sup>
 </p>
@@ -51,15 +51,39 @@ Please see the [models page](loom/models/README.md) for a list of supported mode
 
 Unlike other libraries, tuning Loom is very simple! Usually Loom gets good out-of-the-box performance with full EP, CP, and FSDP. The `modal_bench.py` script allows you to benchmark a training step at a given context length / microbatch size and inspect Perfetto traces. Then, you can set additional options like `--activation-checkpointing` and `--offload-optimizer-state` to save memory as needed.
 
-All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage. For reproducible stochastic rounding, set `Microbatch.sr_seed`.
+All models and configurations run with **full bitwise determinism**, **batch invariance (KL0)**, and **balanced expert routing**. We do not support any configs that intentionally lead to non-determinism or data-dependent memory usage.
 
 ### Using Loom with RL libraries
 
-Loom is the native and best-supported backend for [Spindle](https://github.com/modal-labs/spindle), an open-source Tinker-compatible API that you can self host. We've measured that Loom can run multi-LoRA training [several times faster than Megatron-LM](.github/assets/loom-training-performance-mfu.png).
+Loom is the native and best-supported backend for [Spindle](https://github.com/modal-labs/spindle), an open-source Tinker-compatible API that you can self host.
+
+We've measured that Loom's multi-LoRA engine can run [up to 10x faster than Megatron-Core](https://github.com/modal-labs/loom/blob/main/.github/assets/loom-training-performance-mfu.png) with one active adapter.
 
 There is also [`loom_miles`](loom_miles/README.md), a native integration with the [Miles](https://miles.radixark.com/docs) RL framework.
 
 ## Advanced features
+
+### Full fine-tuning
+
+For [supported models](loom/models/README.md), set `lora_rank=0` to fine-tune all trainable parameters of the language model.
+
+```bash
+LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
+    --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
+```
+
+BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
+`TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
+projections and routed experts in MXFP8.
+
+We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](https://github.com/modal-labs/spindle). Across the last three checkpoints (steps 90, 95, and 100), pass@1 on SWE-bench Pro V2 Hard51 averaged **38.9% with full fine-tuning** and **33.0% with LoRA**. The base model scored 33.3%.
+
+<p align="center">
+  <img src=".github/assets/qwen-rl-100-steps.png" width="840" alt="Over 100 RL steps, the 10-step training pass rate rose from 37.5% to 52.5% for full fine-tuning and from 38.3% to 42.0% for LoRA. Hard51 pass@1 averaged 38.9% and 33.0% over the final three checkpoints. Sampler-to-trainer KL averaged 0.00424 and 0.00365 nats per generated token over the final ten steps."><br>
+  <sup><em>Every five steps, we ran four attempts per Hard51 task. Faint lines show raw values.</em></sup>
+</p>
+
+Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With 64k-token sequences on 32 GB200s, Loom fine-tunes GLM-5.3-Flash at 7.38× Megatron-Core's throughput.
 
 ### Multiple LoRA adapters
 
@@ -94,22 +118,6 @@ Loom runs fused, CUDA-graphable, batch invariant multi-LoRA kernels.
 The trainer allocates FP32 parameters and optimizer state for each LoRA slot. For fixed adapters, setting `lora_adapters` to a list of `LoRAConfig` allocates exact sizes.
 
 To limit which layers can get adapter weights, use `max_lora_config` in place of `max_lora_rank`. For example, `max_lora_config=LoRAConfig(rank=32, train_mlp=False)` reserves space for attention and the output head only.
-
-### Full fine-tuning
-
-> [!WARNING]
-> Loom's full fine-tuning support is not as robust as other libraries, and it may not be as optimized compared to multi-LoRA yet.
-
-For [supported models](loom/models/README.md), set `lora_rank=0` and `weights="pretrained"` to fine-tune the language model.
-
-```bash
-LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
-    --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
-```
-
-BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
-`TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
-projections and routed experts in MXFP8.
 
 ### Image training
 
