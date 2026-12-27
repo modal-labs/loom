@@ -231,7 +231,7 @@ def _mixed_dtype_worker(rank: int, store: str) -> None:
             projection(4096, 8192, torch.bfloat16),
         ]
         model = nn.ParameterList(params)
-        shards = optimizer_shards(model, params, set(), {})
+        shards = optimizer_shards(model, params, set(), set())
         # The BF16 pair fits in one bucket only on the short shard. Both
         # ranks must gather the same matrix when they cross that boundary.
         order = [
