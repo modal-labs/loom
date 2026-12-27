@@ -24,6 +24,7 @@ from .block_scaled_tensor import _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
+from .numerics import DType
 from .optimizer.accumulation import full_fine_tuning
 from .optimizer.adam import MasterAdamW, adam_state, fresh_optimizer
 from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
@@ -91,6 +92,9 @@ class TrainingState:
                         master=master,
                         staging=device,
                         offload_optimizer_state=offload,
+                        moment_dtype=shadow.moment_dtype
+                        if isinstance(shadow, MasterAdamW)
+                        else DType.FP32,
                     )
                 )
         return shadow

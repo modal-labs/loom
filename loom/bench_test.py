@@ -125,6 +125,10 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--trace-dir", ".", "--trace-activities", "cuda", "--trace-stacks"], "CPU"),
         (["--global-batch-tokens", "1024"], "--token-file"),
         (["--moe-cuda-graph-max-tokens", "-1"], "must be nonnegative"),
+        (
+            ["--optimizer-moments", "bf16"],
+            "--optimizer-moments bf16 requires --lora-rank 0",
+        ),
         (["--offload-optimizer-state", "false"], "fraction between 0 and 1"),
         (["--offload-optimizer-state", "1.1"], "fraction between 0 and 1"),
         (["--offload-optimizer-state", "nan"], "fraction between 0 and 1"),
@@ -222,6 +226,28 @@ def test_head_chunk_size_for_full_and_adapter_training(
 
 
 @use_small_gpt_oss()
+def test_full_finetuning_optimizer_cli(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from loom import bench
+
+    output = tmp_path / "report.json"
+    command = [
+        "bench",
+        *"--model gpt-oss-20b --lora-rank 0 --dtype fp32 --seq-len 7".split(),
+        *"--microbatches 1 --warmup 0 --steps 2 --optimizer-moments bf16".split(),
+        "--output",
+        str(output),
+    ]
+    monkeypatch.setattr(sys, "argv", command)
+    bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
+    report = json.loads(output.read_text())
+    assert report["optimizer"] == "AdamW"
+    assert report["optimizer_moments"] == "bf16"
+    assert report["lr"] == 1e-5
+
+
+@use_small_gpt_oss()
 def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -247,6 +273,8 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     assert baseline["expert_precision"]["projection_backend"] == "torch"
     assert baseline["requested_moe_cuda_graph_max_tokens"] == 1537
     assert baseline["moe_cuda_graph_max_tokens"] == 0
+    assert baseline["optimizer"] == "AdamW"
+    assert baseline["optimizer_moments"] == "fp32"
     assert baseline["offload_optimizer_state"] == 0.0
     assert (
         baseline["lora_adapters"]
