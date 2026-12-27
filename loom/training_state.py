@@ -19,7 +19,7 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 
-from .block_scaled_tensor import MXFP8Parameter, _checkpoint_parts
+from .block_scaled_tensor import _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
@@ -77,9 +77,9 @@ class TrainingState:
                 offload = isinstance(shadow, AdamW) and param in shadow.offloaded
                 master = isinstance(shadow, AdamW) and shadow.needs_master(param)
                 host_master = offload and shadow.offload_master
-                initial = None
+                preserved_master = None
                 if isinstance(shadow, AdamW):
-                    initial = shadow.initial_masters.get(param)
+                    preserved_master = shadow.preserved_masters.get(param)
                     param = shadow.state_parameter(param)
                 device = (
                     "cpu"
@@ -91,7 +91,7 @@ class TrainingState:
                         param,
                         group,
                         master=master,
-                        initial_master=initial,
+                        preserved_master=preserved_master,
                         staging=device,
                         offload_optimizer_state=offload,
                         moment_dtype=getattr(shadow, "moment_dtype", None),
@@ -188,7 +188,7 @@ class TrainingState:
             owner = value
             weight = value
             if isinstance(self.optimizer, AdamW) and (
-                name in moments or isinstance(local(value), MXFP8Parameter)
+                name in moments or value in self.optimizer.preserved_masters
             ):
                 owner = self.optimizer.state_parameter(value)
                 if full and self.optimizer.needs_master(value):
@@ -203,7 +203,9 @@ class TrainingState:
                 }
         return weights, {**optimizer, "state": moments}
 
-    def _masters(self) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None]]:
+    def _masters(
+        self,
+    ) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None, torch.Tensor | None]]:
         opt = self.optimizer
         if not isinstance(opt, AdamW) or not full_fine_tuning(self.model):
             return
@@ -211,7 +213,7 @@ class TrainingState:
         shards = opt.shards or {}
         for name, param in self.model.named_parameters():
             if param in trained and param.requires_grad and opt.needs_master(param):
-                yield name, param, shards.get(param)
+                yield name, param, shards.get(param), opt.preserved_masters.get(param)
 
     def _aliases(self) -> Iterator[tuple[str, str]]:
         if full_fine_tuning(self.model):
@@ -233,11 +235,9 @@ class TrainingState:
         # even before the first update or when a rank has unused parameters.
         opt = self._optimizer_template(moments=True)
         masters = {}
-        for name, param, shard in self._masters():
+        for name, param, shard, preserved in self._masters():
             master = opt.state[param].pop("master")
-            if not self.optimizer.state.get(param) and not isinstance(
-                local(param), MXFP8Parameter
-            ):
+            if preserved is None and not self.optimizer.state.get(param):
                 # Before the first update a dense compute weight is authoritative.
                 local(master).copy_(
                     shard.view(param.detach()) if shard else local(param.detach())
@@ -250,16 +250,11 @@ class TrainingState:
     def model_state_dict(self) -> dict:
         """DCP destination for a weights-only load, with no Adam allocations."""
         weights = get_model_state_dict(self.model)
-        if isinstance(self.optimizer, AdamW):
+        if isinstance(self.optimizer, AdamW) and self.optimizer.preserved_masters:
             self.optimizer.synchronize_offload()
-            for name, param, _ in self._masters():
-                if isinstance(local(param), MXFP8Parameter):
-                    entry = self.optimizer.state.get(param)
-                    weights[name] = (
-                        entry["master"]
-                        if entry
-                        else self.optimizer.initial_masters[param]
-                    )
+            for name, _, _, preserved in self._masters():
+                if preserved is not None:
+                    weights[name] = preserved
         return self._checkpoint(weights, None)
 
     def _checkpoint(self, model_state: dict, optimizer_state: dict | None) -> dict:
@@ -340,20 +335,13 @@ class TrainingState:
         # DCP loaded the exact master into its destination shard. Recreate
         # compute replicas using the same cast and gather as an AdamW update.
         replicas = {}
-        for name, param, shard in self._masters():
+        for name, param, shard, preserved in self._masters():
             weight = param.detach()
             master = model[name]
             if name in active:
                 active[name]["master"] = master
-            elif isinstance(local(weight), MXFP8Parameter):
-                assert isinstance(self.optimizer, AdamW)
-                entry = self.optimizer.state.get(param)
-                owner = (
-                    entry["master"] if entry else self.optimizer.initial_masters[param]
-                )
-                local(owner).copy_(local(master))
-                if saved is not None:
-                    self.optimizer.initial_masters[param] = owner
+            elif preserved is not None:
+                local(preserved).copy_(local(master))
             elif saved is None:
                 continue
             if shard:

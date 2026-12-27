@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -12,7 +12,6 @@ from torch.distributed.tensor import DTensor, Shard
 
 from ..block_scaled_tensor import MXFP8Parameter
 from ..hardware import training_gpu_family
-from ..host_memory import local_memory
 from ..kernels.rounding import model_rounding_key
 from ..layers.linear import Linear
 from ..optimizer.sharding import local
@@ -131,7 +130,9 @@ def _can_pack(p: Tensor, optimizer: AdamW) -> bool:
 
 
 @torch.no_grad()
-def pack_training_weights(model: nn.Module, optimizer: AdamW) -> None:
+def pack_training_weights(
+    model: nn.Module, weights: Iterable[Tensor], optimizer: AdamW
+) -> None:
     """Replace trainable compute leaves once the exact FP32 owners are known."""
     groups = [
         group
@@ -141,41 +142,21 @@ def pack_training_weights(model: nn.Module, optimizer: AdamW) -> None:
     ]
     handles = {fp.sharded_param: fp for group in groups for fp in group.fsdp_params}
 
-    def pack(p: Tensor) -> None:
+    for p in weights:
         if (
             not p.requires_grad
             or p.dtype != torch.bfloat16
             or not _can_pack(p, optimizer)
         ):
-            return
-        if p in optimizer.initial_masters:
-            return
-        # Process one leaf at a time so that setup does not retain the original
-        # model alongside the packed model and optimizer master.
-        source = optimizer.state_parameter(p).detach()
-        if p in optimizer.offloaded:
-            with local_memory(p.device):
-                master = torch.empty_like(
-                    source,
-                    device="cpu",
-                    pin_memory=True,
-                    dtype=torch.float32,
-                    memory_format=torch.contiguous_format,
-                ).copy_(source)
-        else:
-            master = source.to(
-                torch.float32, copy=True, memory_format=torch.contiguous_format
-            )
-        optimizer.initial_masters[p] = master
+            continue
+        # Pack one leaf at a time so the full BF16 and packed models never coexist.
+        optimizer.preserve_master(p)
         packed = MXFP8Parameter.pack(local(p).detach())
         if isinstance(p, DTensor):
             p._local_tensor = packed
             handles[p]._sharded_param_data = packed.view(-1)
         else:
             torch.utils.swap_tensors(p, nn.Parameter(packed))
-
-    for weight in training_weights(model):
-        pack(weight)
 
     for group in groups:
         _rank_major_gather(group)

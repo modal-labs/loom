@@ -231,7 +231,7 @@ def test_adamw_configuration() -> None:
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [DType.FP32, DType.BF16])
 def test_batched_adamw_matches_individual_updates(dtype: DType) -> None:
-    params = [nn.Parameter(torch.ones(n, device="cuda")) for n in (1031, 2048, 1057)]
+    params = [nn.Parameter(torch.ones(n, device="cuda")) for n in (33, 2048, 8193)]
     single = deepcopy(params)
     opt = AdamW(params, fused=True, moment_dtype=dtype)
     ref = AdamW([{"params": [p]} for p in single], fused=True, moment_dtype=dtype)
