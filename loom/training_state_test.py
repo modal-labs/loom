@@ -12,7 +12,7 @@ from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch
 from loom.layers.lora_config import LoRAConfig
 from loom.numerics import DType
-from loom.optimizer import AdamW, MasterAdamW
+from loom.optimizer import AdamW, AdamWConfig
 from loom.parallelism import Parallelism
 from loom.train import Trainer, training_optimizer
 from loom.training_state import TrainingState
@@ -369,7 +369,7 @@ def _check_master_resharding(
                 device,
                 1e-3,
                 parallelism=layout,
-                optimizer=AdamW(moment_dtype=moment_dtype),
+                optimizer=AdamWConfig(moment_dtype=moment_dtype),
                 offload_optimizer_state=fsdp > 1,
             )
         )
@@ -384,7 +384,7 @@ def _check_master_resharding(
 
     def full(job: TrainingState) -> dict[str, torch.Tensor]:
         p = next(job.model.parameters())
-        assert isinstance(job.optimizer, MasterAdamW)
+        assert isinstance(job.optimizer, AdamW)
         job.optimizer.synchronize_offload()
         if job.optimizer.shards:
             master = job.optimizer.state[p]["master"]

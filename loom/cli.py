@@ -6,7 +6,7 @@ import argparse
 
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .numerics import DType
-from .optimizer._config import AdamW, validate_offload_fraction
+from .optimizer._config import AdamWConfig, validate_offload_fraction
 from .parallelism import Parallelism
 from .train import (
     DEFAULT_HEAD_CHUNK_SIZE,
@@ -157,10 +157,10 @@ def add_moe_graph_argument(parser: argparse.ArgumentParser) -> None:
 
 def optimizer_from_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
-) -> AdamW:
+) -> AdamWConfig:
     if args.lora_rank and args.optimizer_moment_dtype != DType.FP32:
         parser.error("--optimizer-moment-dtype bf16 requires --lora-rank 0")
-    return AdamW(moment_dtype=args.optimizer_moment_dtype)
+    return AdamWConfig(moment_dtype=args.optimizer_moment_dtype)
 
 
 def add_checkpoint_arguments(
