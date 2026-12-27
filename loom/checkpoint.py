@@ -33,14 +33,12 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
-from torch.optim import Adam
-from torch.optim import AdamW as TorchAdamW
 
 from .adapters import AdapterSlot, agree_on_adapter
 from .layers import LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.lora_config import LoRAConfig
-from .optimizer.adam import AdamW, adam_state
+from .optimizer.adam import AdamW, adam_state, validate_checkpoint_optimizer
 from .parallelism import ExpertParallel, expert_shards
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
@@ -312,11 +310,7 @@ def _adam_states(
     optimizer: torch.optim.Optimizer, params: Mapping[str, Tensor], *, empty: bool
 ) -> dict[str, dict[str, Tensor]]:
     """Each leaf's AdamW state. A leaf that never stepped has zero moments at step 0."""
-    if type(optimizer) not in (Adam, TorchAdamW, AdamW):
-        raise TypeError(
-            "Adapter optimizer state supports torch.optim.Adam, AdamW and Loom "
-            f"AdamW only, got {type(optimizer).__qualname__}"
-        )
+    validate_checkpoint_optimizer(optimizer)
     groups = {p: group for group in optimizer.param_groups for p in group["params"]}
     if isinstance(optimizer, AdamW) and not empty:
         # Snapshot copies of host moments read them directly on the CPU.
