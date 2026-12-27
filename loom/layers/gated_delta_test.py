@@ -237,8 +237,8 @@ def test_qkv_conv(taps: int, widths: tuple[int, int, int]) -> None:
     ]
     ref = F.silu((torch.cat(windows, 1) * w.float().squeeze(1)).sum(-1))
     expected = torch.autograd.grad(ref, (x, w), dy.float())
-    for got, want in zip((y, *grads), (ref, *expected), strict=True):
-        assert (got.float() - want.float()).norm() < 0.01 * want.float().norm()
+    for got, want in zip((y, *grads), (ref.to(y.dtype), *expected), strict=True):
+        assert (got.float() - want.float()).norm() < 5e-4 * want.float().norm()
 
 
 @pytest.mark.gpu(sm_min=90)

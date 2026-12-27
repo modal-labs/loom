@@ -21,7 +21,7 @@ from torch import Tensor
 from loom.hardware import training_gpu_family
 
 from ..autograd import Function, FunctionCtx
-from ..blockscaled.common import _ptx, dispatch, loadvec, view
+from ..blockscaled.common import dispatch, loadvec, view
 from .cp.exchange import HaloExchange
 from .short_conv import _tile_plan
 
@@ -75,44 +75,10 @@ def _plans(
     return tensor(inner), tensor(~inner)
 
 
-def _fma(a: Float32, b: Float32, acc: Float32) -> Float32:
-    return _ptx(Float32, "fma.rn.f32 $0,$1,$2,$3;", "=f,f,f,f", a, b, acc)
-
-
-def _silu(x: Float32) -> Float32:
-    # Match the operation order and division mode of the previous Triton SiLU.
-    return _ptx(
-        Float32,
-        "{ .reg .f32 y; mul.f32 y,$1,0fBFB8AA3B; ex2.approx.f32 y,y;"
-        " add.f32 y,y,0f3F800000; div.full.f32 y,0f3F800000,y; mul.f32 $0,y,$1; }",
-        "=f,f",
-        x,
-    )
-
-
-def _dsilu(z: Float32, upstream: Float32) -> Float32:
-    return _ptx(
-        Float32,
-        "{ .reg .f32 g,a,b; mul.f32 g,$1,0fBFB8AA3B; ex2.approx.f32 g,g;"
-        " add.f32 g,g,0f3F800000; div.full.f32 g,0f3F800000,g;"
-        " mul.rn.f32 a,$2,g; sub.rn.f32 b,0f3F800000,g;"
-        " fma.rn.f32 b,b,$1,0f3F800000; mul.rn.f32 $0,a,b; }",
-        "=f,f,f",
-        z,
-        upstream,
-    )
-
-
-def _add_product(acc: Float32, a: Float32, b: Float32) -> Float32:
-    # Keep the product and addition separately rounded on both GPU families.
-    return _ptx(
-        Float32,
-        "{ .reg .f32 p; mul.rn.f32 p,$2,$3; add.rn.f32 $0,$1,p; }",
-        "=f,f,f,f",
-        acc,
-        a,
-        b,
-    )
+def _sigmoid(x: Float32) -> Float32:
+    log2e = Float32(1.4426950408889634)
+    exp = cute.exp2(-x * log2e, approx=True)
+    return cute.div(Float32(1), Float32(1) + exp, full=True)
 
 
 @cute.jit
@@ -169,7 +135,7 @@ def _dot(
             acc[1] = pair[1]
         else:
             for j in c.range_constexpr(vec):
-                acc[j] = _fma(
+                acc[j] = cute.fma(
                     Float32(samples[j, i + t]), Float32(weights[j * taps + t]), acc[j]
                 )
     return acc
@@ -189,7 +155,9 @@ def _forward(
         acc = _dot(samples, weights, i, cfg)
         values = cute.make_rmem_tensor(cfg.vec, proj.dtype)
         for j in c.range_constexpr(cfg.vec):
-            value = _silu(acc[j]) if c.const_expr(cfg.silu) else acc[j]
+            value = acc[j]
+            if c.const_expr(cfg.silu):
+                value = value * _sigmoid(value)
             values[j] = value.to(proj.dtype)
         if c.const_expr(cfg.edge):
             if first + i < count:
@@ -225,8 +193,8 @@ def _backward(
         else:
             cute.autovec_copy(view(proj, i * stride, vec), grads[None, i])
 
-    # Ring of consecutive preactivation gradients. Reconstruct SiLU with
-    # the same rounding as a saved preactivation, reusing the inputs for dW.
+    # Keep the recomputed preactivation in FP32 for the SiLU derivative.
+    # Each input gradient needs only the last 'taps' preactivation gradients.
     ds = cute.make_rmem_tensor((vec, taps), Float32)
     partial = cute.make_rmem_tensor((vec, taps), Float32)
     partial.fill(0.0)
@@ -236,7 +204,9 @@ def _backward(
         for j in c.range_constexpr(vec):
             grad = Float32(grads[j, i])
             if c.const_expr(cfg.silu):
-                grad = _dsilu(Float32(acc[j].to(proj.dtype)), grad)
+                z = acc[j]
+                gate = _sigmoid(z)
+                grad = grad * gate * cute.fma(Float32(1) - gate, z, Float32(1))
                 if c.const_expr(cfg.edge):
                     # A padded preactivation can overflow even with finite inputs.
                     if first + i < 0 or first + i >= count:
@@ -251,28 +221,25 @@ def _backward(
                 if c.const_expr(cfg.packed):
                     g = (ds[0, slot], ds[1, slot])
                     coeff = (Float32(weights[tap]), Float32(weights[taps + tap]))
-                    d = cute.arch.add_packed_f32x2(
-                        (delta[0], delta[1]), cute.arch.mul_packed_f32x2(g, coeff)
-                    )
+                    d = cute.arch.fma_packed_f32x2(g, coeff, (delta[0], delta[1]))
                     delta[0] = d[0]
                     delta[1] = d[1]
                     if c.const_expr(cfg.train_taps):
                         src = (Float32(samples[0, i]), Float32(samples[1, i]))
-                        p = cute.arch.add_packed_f32x2(
-                            (partial[0, tap], partial[1, tap]),
-                            cute.arch.mul_packed_f32x2(g, src),
+                        p = cute.arch.fma_packed_f32x2(
+                            g, src, (partial[0, tap], partial[1, tap])
                         )
                         partial[0, tap] = p[0]
                         partial[1, tap] = p[1]
                 else:
                     for j in c.range_constexpr(vec):
                         g = ds[j, slot]
-                        delta[j] = _add_product(
-                            delta[j], g, Float32(weights[j * taps + tap])
+                        delta[j] = cute.fma(
+                            g, Float32(weights[j * taps + tap]), delta[j]
                         )
                         if c.const_expr(cfg.train_taps):
-                            partial[j, tap] = _add_product(
-                                partial[j, tap], g, Float32(samples[j, i])
+                            partial[j, tap] = cute.fma(
+                                g, Float32(samples[j, i]), partial[j, tap]
                             )
             result = cute.make_rmem_tensor(vec, dx.dtype)
             result.store(delta.load().to(dx.dtype))
