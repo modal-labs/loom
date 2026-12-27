@@ -27,16 +27,17 @@ def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    "requires_x,requires_w,dtype",
+    "requires_x,requires_w,dtype,wide",
     [
-        (True, True, torch.float32),
-        (True, True, torch.bfloat16),
-        (False, True, torch.float32),
-        (True, False, torch.float32),
+        (True, True, torch.float32, False),
+        (True, True, torch.bfloat16, False),
+        (True, True, torch.bfloat16, True),
+        (False, True, torch.float32, False),
+        (True, False, torch.float32, False),
     ],
 )
 def test_projection_matches_quantized_operands(
-    requires_x: bool, requires_w: bool, dtype: torch.dtype
+    requires_x: bool, requires_w: bool, dtype: torch.dtype, wide: bool
 ) -> None:
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
@@ -56,6 +57,8 @@ def test_projection_matches_quantized_operands(
         .mT.detach()
         .requires_grad_(requires_w)
     )
+    if wide:
+        w.grad_dtype = torch.float32
     dy = torch.randn(sum(counts), n, device="cuda", dtype=torch.bfloat16)
     bank = MXFP8TrainingWeight(w)
     y = bank.project(x, cu)
@@ -87,7 +90,7 @@ def test_projection_matches_quantized_operands(
     if requires_x:
         refs.append(torch.cat(refdx))
     if requires_w:
-        refs.append(torch.stack(refdw).to(dtype))
+        refs.append(torch.stack(refdw).to(w.grad_dtype))
     for got, want in zip([y, *actual], [wanted, *refs], strict=True):
         assert got.dtype == want.dtype
         delta = (got.float() - want.float()).norm() / want.float().norm()

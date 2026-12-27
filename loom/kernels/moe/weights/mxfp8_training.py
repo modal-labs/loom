@@ -57,7 +57,7 @@ def _weight_operand(
             convert(values, MXFP8Buffers(*parts))
 
     # The same symmetric buffer receives dW, potentially in FP32.
-    grad_dtype = torch.float32 if isinstance(master, MXFP8Parameter) else master.dtype
+    grad_dtype = master.grad_dtype or torch.float32
     staged = replicas.stage(
         "parameters",
         cast,
@@ -76,11 +76,7 @@ class MXFP8ProjectionState:
 
     def __init__(self, bank: MXFP8TrainingWeight) -> None:
         self.weight_shape = tuple(bank.master.shape)
-        self.weight_dtype = (
-            torch.float32
-            if isinstance(bank.master, MXFP8Parameter)
-            else bank.master.dtype
-        )
+        self.weight_dtype = bank.master.grad_dtype or torch.float32
         self.grad_key = bank.grad_key
         self.live_rows = live_moe_rows()
         self.replicas = bank.replicas

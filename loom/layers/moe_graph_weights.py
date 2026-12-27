@@ -107,7 +107,7 @@ class ExpertWeights:
 
         def operand(w: ExpertWeight) -> ExpertWeight:
             if isinstance(w, MXFP8TrainingWeight):
-                return MXFP8TrainingWeight(leaf(w.master), grad_key=w.grad_key)
+                return _training_weight(w, leaf(w.master))
             return leaf(w) if isinstance(w, Tensor) else w
 
         return self.map_weights(operand, leaf)
@@ -122,6 +122,12 @@ class ExpertWeights:
                 a is b for a, b in zip(self.vectors(), other.vectors(), strict=True)
             )
         )
+
+
+def _training_weight(bank: MXFP8TrainingWeight, master: Tensor) -> MXFP8TrainingWeight:
+    # detach() drops a BF16 projection's FP32 gradient override.
+    master.grad_dtype = bank.master.grad_dtype
+    return MXFP8TrainingWeight(master, grad_key=bank.grad_key)
 
 
 def _leaf(p: Tensor) -> Tensor:
@@ -140,7 +146,7 @@ def _buffer(bank: ExpertWeight) -> ExpertWeight:
     if isinstance(bank, Tensor):
         return _leaf(bank)
     if isinstance(bank, MXFP8TrainingWeight):
-        return MXFP8TrainingWeight(_leaf(bank.master), grad_key=bank.grad_key)
+        return _training_weight(bank, _leaf(bank.master))
     if isinstance(bank, NativePeerWeight):
         outer = bank.expert_scales
         return replace(

@@ -99,9 +99,9 @@ class _Linear(Function):
         from .quack import gemm
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
-        ctx.weight_dtype = (
-            torch.float32 if isinstance(weight, MXFP8Parameter) else weight.dtype
-        )
+        # An unset override reports the leaf dtype. FSDP may temporarily set
+        # grad_dtype=None to defer accumulation casts until reduce-scatter.
+        ctx.weight_dtype = weight.grad_dtype or torch.float32
         ctx.width = weight.size(1)
         ctx.grad_key = grad_key
         if not x.numel():

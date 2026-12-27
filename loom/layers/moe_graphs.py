@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from ..block_scaled_tensor import MXFP8Parameter
 from ..kernels.autograd import Function, FunctionCtx
 from ..kernels.moe.capture import MoECapture, use_capture
 from .adapter_routing import ExpertBatch, use_expert_batch
@@ -469,10 +468,12 @@ class MoEGraphs:
             # One weight-gradient scratch per projection, copied out
             # before a subsequent layer overwrites it.
             base_grads = tuple(
-                torch.empty(p.shape, device=p.device, dtype=torch.float32)
-                if isinstance(p, MXFP8Parameter)
+                torch.empty(
+                    p.shape, device=p.device, dtype=p.grad_dtype or torch.float32
+                )
+                if p.grad_dtype != p.dtype
                 else torch.empty_like(p)
-                for p in self.pending[0][0].parameters()
+                for p in self.pending[0][0].for_capture().parameters()
             )
             for w, factors in self.pending:
                 if self.layers:
