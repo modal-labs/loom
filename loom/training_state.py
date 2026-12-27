@@ -18,15 +18,18 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
-from torch.optim import Adam
-from torch.optim import AdamW as TorchAdamW
 
 from .block_scaled_tensor import _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
 from .optimizer.accumulation import full_fine_tuning
-from .optimizer.adam import AdamW, adam_state, fresh_optimizer
+from .optimizer.adam import (
+    AdamW,
+    adam_state,
+    fresh_optimizer,
+    validate_checkpoint_optimizer,
+)
 from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
 from .parallelism import expert_shards
 
@@ -35,25 +38,19 @@ from .parallelism import expert_shards
 class TrainingState:
     """Pass {"train": TrainingState(...)} to DCP save/load on every rank.
 
-    Supports PyTorch Adam, AdamW and Loom's FP32 master variant. To resume an
-    older mixed-adapter checkpoint with absent moment keys,
-    load into a fresh optimizer with DefaultLoadPlanner(allow_partial_load=True).
+    Supports PyTorch and Loom AdamW. To resume an older mixed-adapter
+    checkpoint with absent moment keys, load into a fresh optimizer with
+    DefaultLoadPlanner(allow_partial_load=True).
     """
 
     model: nn.Module
-    optimizer: Adam
+    optimizer: torch.optim.AdamW
     step: int = 0
 
     def __post_init__(self) -> None:
-        # Subclasses can use additional per-parameter state. Never let DCP
-        # discover an unknown schema by stepping the live optimizer.
-        if type(self.optimizer) not in (Adam, TorchAdamW, AdamW):
-            raise TypeError(
-                "TrainingState supports torch.optim.Adam, AdamW and Loom AdamW "
-                f"only, got {type(self.optimizer).__qualname__}"
-            )
+        validate_checkpoint_optimizer(self.optimizer)
 
-    def _adam_template(self, *, moments: bool) -> Adam:
+    def _adam_template(self, *, moments: bool) -> torch.optim.AdamW:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
         if moments and isinstance(self.optimizer, AdamW):
