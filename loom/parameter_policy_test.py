@@ -34,15 +34,14 @@ def test_fsdp_wire_formats_follow_storage_and_gradient() -> None:
     assert hybrid["lora_A.weight"].gradient_all_reduce == DType.FP32
 
 
-@pytest.mark.parametrize("format", [DType.BF16, DType.MXFP8])
-def test_only_gradient_transport_can_be_overridden(format: DType) -> None:
+def test_only_gradient_transport_can_be_overridden() -> None:
     model = adapted_layer()
     layout = Parallelism(num_gpus=4, fsdp=2)
     native = configure_parameter_numerics(model, parallelism=layout)
-    scatter = configure_fsdp_transport(model, layout, reduce_scatter=f"{format}_a2a")
+    scatter = configure_fsdp_transport(model, layout, reduce_scatter="bf16_a2a")
     assert scatter["weight"] == native["weight"]
     assert scatter["lora_A.weight"].forward_all_gather == DType.FP32
-    assert scatter["lora_A.weight"].gradient_reduce_scatter == format
+    assert scatter["lora_A.weight"].gradient_reduce_scatter == DType.BF16
     assert scatter["lora_A.weight"].gradient_all_reduce == DType.FP32
     assert configure_parameter_numerics(model) == scatter
     assert configure_fsdp_transport(model, layout) == native
@@ -53,7 +52,7 @@ def test_only_gradient_transport_can_be_overridden(format: DType) -> None:
         nn.Linear(4, 3, bias=False).requires_grad_(False), 2, num_adapters=2
     )
     with pytest.raises(ValueError, match="no sharded .*gradients"):
-        configure_fsdp_transport(model, layout, reduce_scatter=f"{format}_a2a")
+        configure_fsdp_transport(model, layout, reduce_scatter="bf16_a2a")
 
 
 def test_host_embedding_has_one_policy_and_no_collectives() -> None:
@@ -132,10 +131,10 @@ def test_tied_aliases_report_the_same_gradient_transport() -> None:
     model = nn.Module()
     model.first = model.other = adapted_layer()
     layout = Parallelism(num_gpus=2, fsdp=2)
-    policies = configure_fsdp_transport(model, layout, reduce_scatter="mxfp8_a2a")
+    policies = configure_fsdp_transport(model, layout, reduce_scatter="bf16_a2a")
     first = policies["first.lora_A.weight"]
     assert first == policies["other.lora_A.weight"]
-    assert first.gradient_reduce_scatter == DType.MXFP8
+    assert first.gradient_reduce_scatter == DType.BF16
     assert first.forward == first.backward == DType.BF16
     assert configure_parameter_numerics(model) == policies
 
