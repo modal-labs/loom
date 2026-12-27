@@ -126,8 +126,8 @@ def test_phase_trace_cli_passes_real_lengths(
         (["--global-batch-tokens", "1024"], "--token-file"),
         (["--moe-cuda-graph-max-tokens", "-1"], "must be nonnegative"),
         (
-            ["--optimizer-moments", "bf16"],
-            "--optimizer-moments bf16 requires --lora-rank 0",
+            ["--optimizer-moment-dtype", "bf16"],
+            "--optimizer-moment-dtype bf16 requires --lora-rank 0",
         ),
         (["--offload-optimizer-state", "false"], "fraction between 0 and 1"),
         (["--offload-optimizer-state", "1.1"], "fraction between 0 and 1"),
@@ -235,7 +235,7 @@ def test_full_finetuning_optimizer_cli(
     command = [
         "bench",
         *"--model gpt-oss-20b --lora-rank 0 --dtype fp32 --seq-len 7".split(),
-        *"--microbatches 1 --warmup 0 --steps 2 --optimizer-moments bf16".split(),
+        *"--microbatches 1 --warmup 0 --steps 2 --optimizer-moment-dtype bf16".split(),
         "--output",
         str(output),
     ]
@@ -243,7 +243,7 @@ def test_full_finetuning_optimizer_cli(
     bench.benchmark(bench.parse_args(), torch.device("cpu"), 0, 1)
     report = json.loads(output.read_text())
     assert report["optimizer"] == "AdamW"
-    assert report["optimizer_moments"] == "bf16"
+    assert report["optimizer_moment_dtype"] == "bf16"
     assert report["lr"] == 1e-5
 
 
@@ -274,7 +274,7 @@ def test_layer_checkpoint_cli_preserves_two_adamw_updates(
     assert baseline["requested_moe_cuda_graph_max_tokens"] == 1537
     assert baseline["moe_cuda_graph_max_tokens"] == 0
     assert baseline["optimizer"] == "AdamW"
-    assert baseline["optimizer_moments"] == "fp32"
+    assert baseline["optimizer_moment_dtype"] == "fp32"
     assert baseline["offload_optimizer_state"] == 0.0
     assert (
         baseline["lora_adapters"]
