@@ -470,5 +470,5 @@ def _store_bf16_moments(
     for out, value, bits in ((m, avg, noise & 0xFFFF), (v, sq, noise >> 16)):
         raw = value.view(torch.int32)
         rounded = (raw >> 16) + (bits < (raw & 0xFFFF))
-        rounded.masked_fill_(value.isnan(), 0x7FC0)
+        rounded.masked_fill_(value.isnan(), 0x7FFF)
         out.copy_(rounded.to(torch.int16).view(torch.bfloat16))
