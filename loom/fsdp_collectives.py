@@ -11,7 +11,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     ReduceScatter,
 )
 
-from .kernels.bf16_grad import accumulate_bf16, reduce_bf16
+from .kernels.bf16_grad import pack_bf16, reduce_bf16
 from .kernels.rounding import RoundingKey, RoundingStream
 
 
@@ -48,16 +48,22 @@ class AllToAllReduceScatter(DefaultAllocMixin, ReduceScatter):
                 "Expected an FP32 buffer matching the static wire layout. All managed "
                 "trainable parameters must participate in gradient reduction."
             )
-        pieces = []
-        for part, key in zip(
-            tensor.view(rows, -1).split(self.widths, dim=1), self.keys, strict=True
+        send = tensor.new_empty((rows, sum(self.wire_widths)), dtype=torch.uint8)
+        for part, target, key in zip(
+            tensor.view(rows, -1).split(self.widths, dim=1),
+            send.split(self.wire_widths, dim=1),
+            self.keys,
+            strict=True,
         ):
-            if key is not None:
-                part = accumulate_bf16(
-                    part, None, key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
+            if key is None:
+                target.copy_(part.view(torch.uint8))
+            else:
+                pack_bf16(
+                    part,
+                    key.draws(RoundingStream.GRAD_REDUCE_SCATTER),
+                    out=target.view(torch.bfloat16),
                 )
-            pieces.append(part.view(torch.uint8))
-        return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=1)
+        return send
 
     def __call__(
         self,
