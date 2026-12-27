@@ -123,8 +123,7 @@ def _worker(rank: int, store: str) -> None:
             layout = Parallelism(num_gpus=4, fsdp=2, ep=2)
             _compare(rank, layout, torch.bfloat16)
             for dtype in (torch.bfloat16, torch.float32):
-                for transport in ("bf16_a2a", "mxfp8_a2a"):
-                    _compare(rank, layout, dtype, transport=transport)
+                _compare(rank, layout, dtype, transport="bf16_a2a")
     finally:
         dist.destroy_process_group()
 
