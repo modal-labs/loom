@@ -72,7 +72,16 @@ def adam_state(
     return state
 
 
-def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
+def validate_checkpoint_optimizer(optimizer: torch.optim.Optimizer) -> None:
+    # Subclasses can add per-parameter state that our checkpoint templates lack.
+    if type(optimizer) not in (torch.optim.AdamW, AdamW):
+        raise TypeError(
+            "Checkpointing requires torch.optim.AdamW or loom.optimizer.AdamW, "
+            f"got {type(optimizer).__qualname__}"
+        )
+
+
+def fresh_optimizer[T: torch.optim.AdamW](optimizer: T) -> T:
     """Copy the update policy without sharing live state or parameter groups."""
     groups = [dict(group) for group in optimizer.param_groups]
     fresh = type(optimizer)(groups)

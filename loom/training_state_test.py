@@ -78,9 +78,9 @@ def test_dcp_offloaded_moments_and_shared_table_single_writer(tmp_path: Path) ->
     torch.multiprocessing.spawn(_cuda_resume, args=(tmp_path,), nprocs=2)
 
 
-@pytest.mark.parametrize("optimizer", [torch.optim.Adam, torch.optim.AdamW])
+@pytest.mark.parametrize("optimizer", [torch.optim.AdamW, AdamW])
 def test_snapshot_does_not_advance_fresh_optimizer(
-    optimizer: type[torch.optim.Adam],
+    optimizer: type[torch.optim.AdamW],
 ) -> None:
     model = torch.nn.Linear(2, 2)
     opt = optimizer(model.parameters())
@@ -97,10 +97,11 @@ def test_unknown_optimizer_schema_is_rejected_without_stepping() -> None:
         pass
 
     model = torch.nn.Linear(2, 2)
-    optimizer = CustomAdamW(model.parameters())
-    with pytest.raises(TypeError, match="CustomAdamW"):
-        TrainingState(model, optimizer)
-    assert not optimizer.state
+    for cls in (torch.optim.Adam, CustomAdamW):
+        optimizer = cls(model.parameters())
+        with pytest.raises(TypeError, match=cls.__name__ + "$"):
+            TrainingState(model, optimizer)  # ty: ignore[invalid-argument-type]
+        assert not optimizer.state
 
 
 @_single_process_dcp
@@ -136,10 +137,10 @@ def test_dcp_requires_matching_max_lora_config() -> None:
     source = build_test_gpt_oss(max_lora_config=LoRAConfig(5, train_mlp=False))
     target = build_test_gpt_oss(max_lora_rank=5)
     state = TrainingState(
-        source, torch.optim.Adam(source.parameters())
+        source, torch.optim.AdamW(source.parameters())
     ).model_state_dict()
     with pytest.raises(ValueError, match="maximum LoRA configuration"):
-        TrainingState(target, torch.optim.Adam(target.parameters())).load_state_dict(
+        TrainingState(target, torch.optim.AdamW(target.parameters())).load_state_dict(
             state
         )
 
