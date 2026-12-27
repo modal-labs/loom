@@ -132,7 +132,7 @@ class OptimizerConfig(ABC):
                 raise TypeError(
                     "Packed MXFP8 training requires Loom AdamW or MuonAdamW"
                 )
-            pack_training_weights(model, optimizer)
+            pack_training_weights(model, block_shapes, optimizer)
         return optimizer
 
     @abstractmethod

@@ -251,3 +251,12 @@ def test_mxfp8_masters_survive_warmup_and_checkpoint(tmp_path: Path) -> None:
     dcp.load({"train": state}, checkpoint_id=tmp_path / "partial")
     check(updated)
     assert list(opt.state) == [model.proj.weight]
+
+    # A reset clears moments while preserving the exact FP32 weights.
+    master = opt.state[model.proj.weight]["master"]
+    opt.state.clear()
+    assert state.model_state_dict()["model"]["proj.weight"] is master
+    check(updated)
+    model.proj.weight.grad = torch.zeros(model.proj.weight.shape)
+    opt.step()
+    assert opt.state[model.proj.weight]["master"] is master
