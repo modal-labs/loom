@@ -6,10 +6,16 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from loom import AdamWConfig, DType, MuonAdamWConfig, OptimizerConfig, TrainingConfig
+from loom import DType, TrainingConfig
 from loom.layers.linear import LoRALinear
 from loom.models.moe import ExpertBank
-from loom.optimizer import AdamW, MuonAdamW
+from loom.optimizer import (
+    AdamW,
+    AdamWConfig,
+    MuonAdamW,
+    MuonAdamWConfig,
+    OptimizerConfig,
+)
 from loom.train import temporary_update, training_optimizer
 
 
