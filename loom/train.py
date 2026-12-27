@@ -41,14 +41,9 @@ from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
-from .optimizer._config import AdamWConfig, MuonAdamWConfig, validate_offload_fraction
+from .optimizer._config import AdamWConfig, OptimizerConfig, validate_offload_fraction
 from .optimizer.adam import AdamW
-from .parallelism import (
-    ExpertParallel,
-    Parallelism,
-    SupportsContextParallel,
-    expert_shards,
-)
+from .parallelism import ExpertParallel, Parallelism, SupportsContextParallel
 
 if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
@@ -111,7 +106,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
-    optimizer: AdamWConfig | MuonAdamWConfig = AdamWConfig()
+    optimizer: OptimizerConfig = AdamWConfig()
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_reduce_scatter: str | None = None
@@ -125,8 +120,8 @@ class TrainingConfig:
             and self.expert_grad_rounding != "stochastic"
         ):
             raise ValueError("MXFP8 training uses stochastic rounding")
-        if not isinstance(self.optimizer, (AdamWConfig, MuonAdamWConfig)):
-            raise TypeError("optimizer must be AdamWConfig() or MuonAdamWConfig()")
+        if not isinstance(self.optimizer, OptimizerConfig):
+            raise TypeError("optimizer must be an OptimizerConfig")
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         object.__setattr__(
@@ -960,143 +955,20 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
-    optimizer: AdamWConfig | MuonAdamWConfig = AdamWConfig(),
+    optimizer: OptimizerConfig = AdamWConfig(),
     offload_optimizer_state: float = 0.0,
 ) -> tuple[nn.Module, torch.optim.AdamW]:
     """Shard or register replicas and initialize the requested optimizer."""
-    from .fsdp import local_parameters, shard_model
-    from .optimizer.accumulation import (
-        configure_gradient_accumulation,
-        full_fine_tuning,
+    if not isinstance(optimizer, OptimizerConfig):
+        raise TypeError("optimizer must be an OptimizerConfig")
+    return model, optimizer.build(
+        model,
+        lr,
+        device=device,
+        broadcast_buffers=broadcast_buffers,
+        parallelism=parallelism,
+        offload_optimizer_state=offload_optimizer_state,
     )
-    from .optimizer.sharding import optimizer_shards
-    from .parameter_policy import compressed_gradients
-
-    offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
-    full = full_fine_tuning(model)
-    if isinstance(optimizer, MuonAdamWConfig):
-        if not full:
-            raise ValueError("MuonAdamW requires full fine-tuning (lora_rank=0)")
-        moment_dtype = DType.FP32
-    elif isinstance(optimizer, AdamWConfig):
-        moment_dtype = optimizer.moment_dtype
-        if not full and moment_dtype != DType.FP32:
-            raise ValueError(
-                "BF16 optimizer moments require full fine-tuning (lora_rank=0)"
-            )
-    else:
-        raise TypeError("optimizer must be AdamWConfig() or MuonAdamWConfig()")
-    configured = getattr(model, "loom_parallelism", None)
-    layout = (
-        parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
-    )
-    if layout != getattr(model, "_fsdp_wire_layout", layout):
-        raise ValueError("optimizer parallelism differs from the FSDP wire layout")
-    if configured is not None and layout != configured:
-        raise ValueError("optimizer parallelism differs from the model's FSDP mesh")
-    if full and layout.fsdp == 1:
-        configure_gradient_accumulation(model)
-    if layout.fsdp > 1:
-        if configured is None:
-            shard_model(model, layout, defer_replica_sync=full)
-    elif (
-        dist.is_initialized()
-        and dist.get_world_size() > 1
-        and getattr(model, "expert_parallel", None) is None
-    ):
-        _register_replicas(model, broadcast_buffers)
-    # Fused AdamW cannot mix DTensors and ordinary tensors in one call.
-    # Keep full fine-tuning groups stable across changes to FSDP and EP.
-    local = local_parameters(model, layout)
-    owners = (
-        expert_shards(model)
-        if getattr(model, "expert_parallel", None) is not None
-        or (full and hasattr(model, "expert_sharded_parameters"))
-        else set()
-    )
-    params = [p for p in model.parameters() if p.requires_grad]
-    groups = [
-        {"params": group}
-        for group in (
-            [p for p in params if p not in owners and p not in local],
-            [p for p in params if p in owners],
-            [p for p in params if p not in owners and p in local],
-        )
-        if group
-    ]
-    cuda = device.type == "cuda"
-    shards = None
-    block_shapes = {}
-    if full:
-        if getattr(model, "mxfp8_training", False):
-            from .block_scaled_tensor import MXFP8Parameter
-            from .models.mxfp8 import training_weights
-
-            block_shapes = {
-                p: MXFP8Parameter.tile_shape for p in training_weights(model)
-            }
-        shards = optimizer_shards(
-            model,
-            params,
-            owners,
-            compressed_gradients(model),
-            block_shapes=block_shapes,
-        )
-    if isinstance(optimizer, MuonAdamWConfig):
-        from .optimizer.muon import muon_groups
-
-        groups = muon_groups(model, groups)
-    if (
-        isinstance(optimizer, MuonAdamWConfig)
-        or moment_dtype == DType.BF16
-        or shards
-        or (cuda and offload_optimizer_state)
-        or any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
-    ):
-        ep = getattr(model, "expert_parallel", None)
-        offsets = None
-        if ep is not None and moment_dtype == DType.BF16:
-            offsets = {p: ep.group.rank() * p.numel() for p in owners}
-        opt = AdamW(
-            groups,
-            moment_dtype=moment_dtype,
-            expert_offsets=offsets,
-            lr=lr,
-            fused=cuda,
-            foreach=False,
-            offload_optimizer_state=offload_optimizer_state if cuda else 0.0,
-            shards=shards,
-        )
-        if block_shapes:
-            from .models.mxfp8 import pack_training_weights
-
-            pack_training_weights(model, opt)
-    else:
-        opt = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)
-    return model, opt
-
-
-def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:
-    """Start every replica from rank 0's weights and reduce over the world."""
-    from torch.distributed.utils import (
-        _sync_module_states,
-        _verify_param_shape_across_processes,
-    )
-
-    from .block_scaled_tensor import broadcast_block_scaled
-
-    group = dist.group.WORLD
-    assert group is not None
-    skipped = broadcast_block_scaled(model)
-    trainable: list[Tensor] = [
-        p
-        for name, p in model.named_parameters()
-        if p.requires_grad and name not in skipped
-    ]
-    if trainable:
-        _verify_param_shape_across_processes(group, trainable)
-    _sync_module_states(model, group, 250 * 1024 * 1024, 0, skipped, broadcast_buffers)
-    setattr(model, "loom_replicas", True)
 
 
 @contextmanager

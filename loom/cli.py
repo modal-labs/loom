@@ -6,7 +6,12 @@ import argparse
 
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .numerics import DType
-from .optimizer._config import AdamWConfig, MuonAdamWConfig, validate_offload_fraction
+from .optimizer._config import (
+    AdamWConfig,
+    MuonAdamWConfig,
+    OptimizerConfig,
+    validate_offload_fraction,
+)
 from .parallelism import Parallelism
 from .train import (
     DEFAULT_HEAD_CHUNK_SIZE,
@@ -163,16 +168,18 @@ def add_moe_graph_argument(parser: argparse.ArgumentParser) -> None:
 
 def optimizer_from_args(
     parser: argparse.ArgumentParser, args: argparse.Namespace
-) -> AdamWConfig | MuonAdamWConfig:
+) -> OptimizerConfig:
     if args.optimizer == "muon":
-        if args.lora_rank:
-            parser.error("--optimizer muon requires --lora-rank 0")
         if args.optimizer_moment_dtype != DType.FP32:
             parser.error("--optimizer muon only supports FP32 moments")
-        return MuonAdamWConfig()
-    if args.lora_rank and args.optimizer_moment_dtype != DType.FP32:
-        parser.error("--optimizer-moment-dtype bf16 requires --lora-rank 0")
-    return AdamWConfig(moment_dtype=args.optimizer_moment_dtype)
+        optimizer = MuonAdamWConfig()
+        option = "--optimizer muon"
+    else:
+        optimizer = AdamWConfig(moment_dtype=args.optimizer_moment_dtype)
+        option = f"--optimizer-moment-dtype {args.optimizer_moment_dtype}"
+    if args.lora_rank and not optimizer.supports_lora():
+        parser.error(f"{option} requires --lora-rank 0")
+    return optimizer
 
 
 def add_checkpoint_arguments(
