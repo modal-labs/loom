@@ -245,7 +245,7 @@ EP requires mutual GPU peer access within each group. On two separate eight-GPU 
 
 For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and AdamW moments across both hosts while keeping compute weights local to each host.
 
-FSDP and ZeRO-1 reduce gradients in FP32 by default. Set `--fsdp-reduce-scatter` to `bf16_a2a` or `mxfp8_a2a` to stochastically round matrix gradients for all-to-all exchange and sum them in FP32.
+FSDP and ZeRO-1 reduce gradients in FP32 by default. With `--fsdp-reduce-scatter bf16_a2a`, Loom stochastically rounds matrix gradients to BF16 for all-to-all exchange and sums them in FP32.
 
 ### Activation checkpointing
 
