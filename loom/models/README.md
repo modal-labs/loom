@@ -26,7 +26,7 @@ Hugging Face revision.
 | [GLM-5.4](glm5/) | `glm-5.4` | 1,048,576 | Text, Image |  |
 | [Mistral 5](mistral5/) | `mistral-5-{nano,flash}-preview` | 1,048,576 | Text, Image |  |
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
-| [Amazon Ergo](ergo/) (experimental, Blackwell) | `ergo` | 1,048,576 | Text |  |
+| [Amazon Ergo](ergo/) (Blackwell) | `ergo` | 1,048,576 | Text |  |
 
 On supported models, use `--lora-rank 0` for full fine-tuning with AdamW.
 On Blackwell, add `--training-precision mxfp8` to use MXFP8 with stochastic rounding.
@@ -387,7 +387,7 @@ LOOM_HF_VOLUME=your-hf-cache LOOM_GPU=B300:2 uv run modal run -m modal_bench::ma
     --activation-checkpointing layer
 ```
 
-## Amazon Ergo (experimental) ([#180](https://github.com/modal-labs/loom/pull/180))
+## Amazon Ergo ([#180](https://github.com/modal-labs/loom/pull/180))
 
 The [Ergo preset](ergo/) loads [Amazon's MXFP4 checkpoint](https://huggingface.co/Amazon-FMR/Ergo/tree/6c3135eb42c8ef2ae46eb693e1a503f57432ff26)
 for LoRA on Blackwell.
