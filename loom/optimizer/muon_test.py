@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import Tensor, nn
 
-from loom import MuonAdamW
+from loom import MuonAdamWConfig
 from loom.layers.linear import LoRALinear
 from loom.models.moe import ExpertBank
 from loom.train import training_optimizer
@@ -37,7 +37,9 @@ def test_muon_and_adamw_match_fp32_optimizers() -> None:
         }
     ).bfloat16()
     reference = deepcopy(model).float()
-    _, opt = training_optimizer(model, torch.device("cpu"), 0.01, optimizer=MuonAdamW())
+    _, opt = training_optimizer(
+        model, torch.device("cpu"), 0.01, optimizer=MuonAdamWConfig()
+    )
     matrices = ("up.weight", "down.weight")
     muon = _reference([reference.get_parameter(name) for name in matrices])
     others = [p for name, p in reference.named_parameters() if name not in matrices]
@@ -75,7 +77,9 @@ def test_muon_and_adamw_match_fp32_optimizers() -> None:
 def test_muon_updates_each_expert_and_projection_independently() -> None:
     torch.manual_seed(8)
     bank = ExpertBank(4, 6, 3, dtype=torch.bfloat16, zero=True).requires_grad_()
-    _, opt = training_optimizer(bank, torch.device("cpu"), 0.01, optimizer=MuonAdamW())
+    _, opt = training_optimizer(
+        bank, torch.device("cpu"), 0.01, optimizer=MuonAdamWConfig()
+    )
     gate_up, down = bank.gate_up_proj, bank.down_proj
 
     def split(gate_up: Tensor, down: Tensor) -> list[Tensor]:
@@ -98,7 +102,9 @@ def test_muon_updates_each_expert_and_projection_independently() -> None:
 def test_muon_rejects_lora() -> None:
     model = nn.Sequential(LoRALinear(nn.Linear(4, 6), rank=2))
     with pytest.raises(ValueError, match="MuonAdamW requires full fine-tuning"):
-        training_optimizer(model, torch.device("cpu"), 0.01, optimizer=MuonAdamW())
+        training_optimizer(
+            model, torch.device("cpu"), 0.01, optimizer=MuonAdamWConfig()
+        )
 
 
 def test_tied_embedding_stays_on_adamw_and_zero_matrix_is_finite() -> None:
@@ -107,7 +113,9 @@ def test_tied_embedding_stays_on_adamw_and_zero_matrix_is_finite() -> None:
     tied.weight = embed.weight
     hidden = nn.Linear(4, 4, bias=False)
     model = nn.ModuleList([embed, tied, hidden])
-    _, opt = training_optimizer(model, torch.device("cpu"), 1e-5, optimizer=MuonAdamW())
+    _, opt = training_optimizer(
+        model, torch.device("cpu"), 1e-5, optimizer=MuonAdamWConfig()
+    )
     for p in model.parameters():
         p.grad = torch.zeros_like(p)
     before = hidden.weight.detach().clone()

@@ -48,6 +48,14 @@ if triton is not None:
         return tl.join(tl.join(a, c), tl.join(b, d))
 
     @triton.jit
+    def round_bf16(value: tl.tensor, words: tl.tensor) -> tl.tensor:
+        bits = value.to(tl.uint32, bitcast=True)
+        # Use the high 16 bits as the draw. Adding 65535 - draw carries iff low16 > draw.
+        rounded = (bits + ((~words.to(tl.uint32)) >> 16)) >> 16
+        rounded = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, rounded)
+        return rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+    @triton.jit
     def pack_e4m3_sr(
         x0: tl.tensor,
         x1: tl.tensor,
