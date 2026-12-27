@@ -6,7 +6,7 @@ import torch
 from .rounding import RoundingDraws
 
 
-@pytest.mark.gpu(sm=(100, 103))
+@pytest.mark.gpu(sm_min=89)
 @pytest.mark.parametrize("offset", [48, (1 << 36) + 48])
 def test_stochastic_casts(offset: int) -> None:
     import cutlass as c
@@ -66,9 +66,16 @@ def test_stochastic_casts(offset: int) -> None:
     seed = 0x12345678ABCDEF01
     x = torch.linspace(-5, 5, 512)
     x[:8] = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
-    x[9:14] = torch.tensor([-0.0, torch.inf, -torch.inf, 2.0**-10, -(2.0**-10)])
     bits = x.view(torch.int32)
-    bits[8] = 0x7F800001  # NaN with the payload in discarded bits.
+    # Exercise both signs of zero, infinity, signaling/quiet NaN and the
+    # smallest subnormals. Write raw bits so signaling NaNs survive the copy.
+    bits[8:24:2] = torch.tensor(
+        [0, 0x7F800000, 0x7F800001, 0x7FC00000, 1, 0x10000, 0x7FFFFF, 0x800000]
+    )
+    bits[9:24:2] = bits[8:24:2] | -(1 << 31)
+    x[24:32] = torch.tensor(
+        [2**-9, -(2**-9), 7 * 2**-9, 2**-6, 2**-10, -0.25, 448, 449]
+    )
     src = x.cuda()
     out = [
         torch.empty_like(src, dtype=t) for t in (torch.bfloat16, torch.float8_e4m3fn)
@@ -83,6 +90,11 @@ def test_stochastic_casts(offset: int) -> None:
     words = RoundingDraws(torch.tensor(seed), 0).words((256,), offset=offset // 2)
     draws = torch.stack((words & 0xFFFF, words >> 16), dim=1).flatten()
     expected = (bits >> 16) + ((bits & 0xFFFF) > draws)
-    expected[x.isnan()] = 0x7FC0
+    expected[x.isnan()] = 0x7FFF
     assert torch.equal(out[0].view(torch.int16).cpu(), expected.short())
-    assert out[2][:4].tolist() == [0x10, 0x32, 0x54, 0x76]
+    fp8 = out[1].view(torch.uint8)
+    assert fp8[8:16].tolist() == [0, 0x80, 0x7E, 0xFE, 0x7F, 0x7F, 0x7F, 0x7F]
+    assert fp8[16:24].tolist() == [0, 0x80] * 4
+    assert fp8[24:28].tolist() == [1, 0x81, 7, 8]
+    assert out[2][:8].tolist() == [0x10, 0x32, 0x54, 0x76, 0x80, 0xF7, 0x77, 0x77]
+    assert out[2][8:12].tolist() == [0x80] * 4
