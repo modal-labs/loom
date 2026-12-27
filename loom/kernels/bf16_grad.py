@@ -55,9 +55,8 @@ if triton is not None:
         first = base // 4 + start // 4 + tl.arange(0, BLOCK // 4)
         words = philox_words(State, first).reshape(BLOCK)
         bits = value.to(tl.uint32, bitcast=True)
-        # Increment the truncated magnitude with probability low_bits / 2**16.
-        # Both signs share the same encoding, including subnormal magnitudes.
-        rounded = (bits >> 16) + ((words >> 16) < (bits & 0xFFFF))
+        # Adding 65535 - draw carries into the BF16 bits iff low16 > draw.
+        rounded = (bits + ((~words.to(tl.uint32)) >> 16)) >> 16
         rounded = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, rounded)
         result = rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
         tl.store(Out + row * out_stride + col, result, valid)
@@ -100,6 +99,7 @@ def pack_bf16(
                 grad.stride(0),
                 out.stride(0),
                 1024,
+                num_warps=2,
             )
     return out
 
