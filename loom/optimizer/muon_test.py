@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 
 import pytest
@@ -16,23 +17,43 @@ from loom.optimizer import (
     MuonAdamWConfig,
     OptimizerConfig,
 )
+from loom.optimizer.muon import _POLAR_EXPRESS, _direction
 from loom.train import temporary_update, training_optimizer
 
 
-def _reference(params: list[nn.Parameter]) -> torch.optim.Muon:
-    return torch.optim.Muon(
-        params, lr=0.01, weight_decay=0.01, adjust_lr_fn="match_rms_adamw"
-    )
+@torch.no_grad()
+def _reference_step(p: Tensor, momentum: Tensor) -> None:
+    if p.grad is None:
+        return
+    momentum.lerp_(p.grad, 1 - 0.95)
+    # Evaluate the reference one projection at a time.
+    x = p.grad.lerp(momentum, 0.95).bfloat16()
+    x = x / (1.01 * x.norm() + 1e-7)
+    if p.size(0) > p.size(1):
+        x = x.T
+    for a, b, c in _POLAR_EXPRESS:
+        gram = x @ x.T
+        poly = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+        x = torch.addmm(x, poly, x, beta=a)
+    if p.size(0) > p.size(1):
+        x = x.T
+    p.mul_(1 - 0.01 * 0.01).add_(x, alpha=-0.01 * 0.2 * math.sqrt(max(p.shape)))
 
 
 def _check_muon_weight(weight: Tensor, master: Tensor, reference: Tensor) -> None:
-    # BF16 baddbmm in the batched update can round differently from addmm
-    # in torch.optim.Muon across the five Newton-Schulz iterations.
+    # BF16 addmm can round differently from the batched update.
     torch.testing.assert_close(master, reference, rtol=0, atol=2e-4)
     torch.testing.assert_close(weight, master.bfloat16(), rtol=0, atol=0)
 
 
-def test_muon_and_adamw_match_fp32_optimizers() -> None:
+def test_polar_express_on_uneven_singular_values() -> None:
+    # The exact polar factor of a positive diagonal matrix is the identity.
+    x = torch.logspace(0, -2, 64).diag().bfloat16()
+    identity = torch.eye(64)
+    assert (_direction(x, False).float() - identity).norm() < 0.1 * identity.norm()
+
+
+def test_muon_and_adamw_match_reference() -> None:
     torch.manual_seed(7)
     model = nn.ModuleDict(
         {
@@ -48,7 +69,9 @@ def test_muon_and_adamw_match_fp32_optimizers() -> None:
         model, torch.device("cpu"), 0.01, optimizer=MuonAdamWConfig()
     )
     matrices = ("up.weight", "down.weight")
-    muon = _reference([reference.get_parameter(name) for name in matrices])
+    momenta = {
+        name: torch.zeros_like(reference.get_parameter(name)) for name in matrices
+    }
     others = [p for name, p in reference.named_parameters() if name not in matrices]
     adam = torch.optim.AdamW(others, lr=0.01, foreach=False)
 
@@ -63,16 +86,17 @@ def test_muon_and_adamw_match_fp32_optimizers() -> None:
                 p.grad = torch.randn_like(p, dtype=torch.float32)
                 q.grad = p.grad.float()
         opt.step()
-        muon.step()
         adam.step()
         for name, p in model.named_parameters():
             q = reference.get_parameter(name)
             state = dict(opt.state[p])
             master = state.pop("master")
             if name in matrices:
+                _reference_step(q, momenta[name])
                 _check_muon_weight(p, master, q)
-                state.pop("step")
-                torch.testing.assert_close(state, muon.state[q], rtol=0, atol=0)
+                torch.testing.assert_close(
+                    state["momentum_buffer"], momenta[name], rtol=0, atol=0
+                )
             else:
                 torch.testing.assert_close(p, q.bfloat16(), rtol=0, atol=0)
                 torch.testing.assert_close(master, q, rtol=0, atol=0)
@@ -93,23 +117,24 @@ def test_muon_updates_each_expert_and_projection_independently() -> None:
         return [*gate_up[:, 0::2], *gate_up[:, 1::2], *down]
 
     matrices = [nn.Parameter(m.float()) for m in split(gate_up, down)]
-    reference = _reference(matrices)
+    momenta = [torch.zeros_like(q) for q in matrices]
     for _ in range(3):
         gate_up.grad = torch.randn_like(gate_up, dtype=torch.float32)
         down.grad = torch.randn_like(down, dtype=torch.float32)
         for q, grad in zip(matrices, split(gate_up.grad, down.grad), strict=True):
             q.grad = grad.float()
         opt.step()
-        reference.step()
         masters = split(opt.state[gate_up]["master"], opt.state[down]["master"])
-        for p, master, q in zip(split(gate_up, down), masters, matrices, strict=True):
+        for p, master, q, buf in zip(
+            split(gate_up, down), masters, matrices, momenta, strict=True
+        ):
+            _reference_step(q, buf)
             _check_muon_weight(p, master, q)
 
 
 @pytest.mark.gpu
 def test_muon_expert_directions_replay() -> None:
     from loom.engine import _deterministic_training
-    from loom.optimizer.muon import _direction
 
     torch.manual_seed(71)
     with _deterministic_training():
