@@ -22,7 +22,6 @@ from .models.base import Model
 from .optimizer.accumulation import (
     configure_gradient_accumulation,
     full_fine_tuning,
-    install_fsdp_accumulation,
 )
 from .parallelism import expert_shards
 
@@ -118,8 +117,6 @@ def _shard_unit(
         mesh=mesh,
         ignored_params=ignored,
         shard_placement_fn=placement,
-        # Sum in FP32 before rounding into BF16 gradient buffers. The all-to-all hook
-        # quantizes only for transport and returns an FP32 shard.
         mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.float32),
         reshard_after_forward=True,
     )
@@ -190,8 +187,7 @@ def shard_model(
     if defer_replica_sync and mesh.ndim == 2:
         mesh = mesh["fsdp"]
     if full_fine_tuning(model):
-        replicas = mesh.get_group("replicate") if mesh.ndim == 2 else None
-        configure_gradient_accumulation(model, ignored, replicas)
+        configure_gradient_accumulation(model)
     if isinstance(model, Model):
         embedding = model.input_embedding()
         if (
@@ -229,7 +225,6 @@ def shard_model(
     for current, following in pairwise(forward_order):
         current.set_modules_to_forward_prefetch([following])
     _shard_unit(model, mesh, ignored)
-    install_fsdp_accumulation(model)
     if hasattr(model, "expert_row_counts"):
         register_fsdp_forward_method(model, "expert_row_counts")
     setattr(model, "loom_parallelism", layout)

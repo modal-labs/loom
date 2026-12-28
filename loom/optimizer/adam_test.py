@@ -46,7 +46,7 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
         for p, q in zip(model, reference, strict=True):
             if p is model[-1]:
                 continue
-            p.grad = torch.full_like(p, (i + 1) / 8)
+            p.grad = torch.full_like(p, (i + 1) / 8, dtype=torch.float32)
             q.grad = p.grad.float() * (1 / 3)
         opt.gradient_multiplier = 1 / 3
         opt.step()
@@ -81,7 +81,7 @@ def test_master_adamw_matches_fp32_and_isolates_temporary_updates(
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_bf16_accumulation_replays_across_leaf_order(device: str) -> None:
+def test_fp32_accumulation_preserves_small_gradients(device: str) -> None:
     model = nn.ParameterList(
         [torch.ones(2048, dtype=torch.bfloat16, device=device) for _ in range(2)]
     )
@@ -100,13 +100,11 @@ def test_bf16_accumulation_replays_across_leaf_order(device: str) -> None:
         assert a.grad is not None and b.grad is not None
         return a.grad, b.grad
 
-    cpu_rng = torch.get_rng_state()
     with _moe_replay(model, 7):
         expected = accumulate(a, b)
-    assert not torch.equal(*expected)
+    for grad in expected:
+        assert grad.dtype == torch.float32
+        assert (grad == 1 + 1 / 512).all()
     with _moe_replay(model, 8):
-        assert not torch.equal(accumulate(a, b)[0], expected[0])
-    with _moe_replay(model, 7):
         torch.testing.assert_close(accumulate(b, a), expected, rtol=0, atol=0)
     opt.step()
-    assert torch.equal(torch.get_rng_state(), cpu_rng)

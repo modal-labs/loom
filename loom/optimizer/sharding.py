@@ -11,8 +11,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
 
-from ..kernels.bf16_grad import accumulate_bf16
-from ..kernels.rounding import RoundingKey, RoundingStream, model_rounding_key
+from ..kernels.rounding import RoundingKey, model_rounding_key
 
 
 def local(tensor: Tensor) -> Tensor:
@@ -29,7 +28,6 @@ class OptimizerShard:
     start: int
     length: int
     rounding: RoundingKey | None
-    bf16_a2a: bool
 
     def view(self, tensor: Tensor) -> Tensor:
         return local(tensor).narrow(self.dim, self.start, self.length)
@@ -110,11 +108,10 @@ def optimizer_shards(
         length, start = Shard.local_shard_size_and_offset(
             local(p).size(dim), n, group.rank()
         )
-        bf16_a2a = p in compressed
         key = None
-        if p.dtype == torch.bfloat16 or bf16_a2a:
+        if p in compressed:
             key = model_rounding_key(model).site(f"zero:{names[p]}")
-        shards[p] = OptimizerShard(mesh, group, dim, start, length, key, bf16_a2a)
+        shards[p] = OptimizerShard(mesh, group, dim, start, length, key)
     return shards
 
 
@@ -132,7 +129,7 @@ def buckets(
     for p in params:
         shard = shards.get(p)
         group = shard.group if shard is not None else None
-        key = group, p.dtype, shard.bf16_a2a if shard else False
+        key = group, p.dtype, shard is not None and shard.rounding is not None
         batch, size = pending.get(key, ([], 0))
         # The FP32 reduction can be twice as large as the compute weight.
         nbytes = local(p).numel() * 4
@@ -156,15 +153,6 @@ def _direct(tensors: list[Tensor], n: int) -> bool:
     return (
         len(tensors) == 1 and tensors[0].is_contiguous() and tensors[0].size(0) % n == 0
     )
-
-
-def _unpack_gradient(part: Tensor, target: Tensor, key: RoundingKey | None) -> Tensor:
-    # The replica average has its own stream, separate from local accumulation.
-    value = part[: target.numel()].view_as(target)
-    if target.dtype != torch.bfloat16:
-        return value
-    assert key is not None
-    return accumulate_bf16(value, None, key.draws(RoundingStream.REPLICA_AVERAGE))
 
 
 def reduce_scatter_gradients(
@@ -193,7 +181,7 @@ def reduce_scatter_gradients(
         ).float()
         reduced = packed.new_empty(packed.numel() // n)
         widths = _widths(grads, n)
-        if shards[bucket[0]].bf16_a2a:
+        if keys[0] is not None:
             from ..fsdp_collectives import AllToAllReduceScatter
 
             scatter = AllToAllReduceScatter(widths, keys)
@@ -206,10 +194,8 @@ def reduce_scatter_gradients(
         torch._foreach_copy_(
             targets,
             [
-                _unpack_gradient(part, t, key)
-                for part, t, key in zip(
-                    reduced.split(widths), targets, keys, strict=True
-                )
+                part[: t.numel()].view_as(t)
+                for part, t in zip(reduced.split(widths), targets, strict=True)
             ],
         )
         del packed, reduced

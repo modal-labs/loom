@@ -17,7 +17,7 @@ from torch.distributed.tensor import DTensor, Shard
 from loom._testing import run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.engine import _moe_replay
-from loom.kernels.bf16_grad import accumulate_bf16
+from loom.kernels.bf16_grad import pack_bf16
 from loom.kernels.rounding import RoundingKey, RoundingStream
 from loom.numerics import DType
 from loom.parallelism import Parallelism
@@ -78,12 +78,10 @@ class _Layer(BlockScaledModule):
 
 
 def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
-    # Observe the actual collective. The optimizer sees BF16 leaf gradients
-    # even though FSDP reduces those gradients in FP32.
     torch.manual_seed(59 + dist.get_rank())
     model = nn.Linear(128, 256, device=device, dtype=torch.bfloat16)
     policies = configure_fsdp_transport(model, layout, reduce_scatter="fp32")
-    assert policies["weight"].gradient == DType.BF16
+    assert policies["weight"].gradient == DType.FP32
     assert policies["weight"].gradient_reduce_scatter == DType.FP32
     layout.configure_fsdp(model)
     x = torch.ones(1, 128, device=device, dtype=torch.bfloat16)
@@ -96,19 +94,17 @@ def _check_fp32_reduction(layout: Parallelism, device: torch.device) -> None:
     assert reduce.call_args.kwargs["output"].dtype == torch.float32
     assert isinstance(model.weight, DTensor) and isinstance(model.weight.grad, DTensor)
     torch.testing.assert_close(
-        model.weight.grad.to_local(), torch.ones_like(model.weight.to_local())
+        model.weight.grad.to_local(),
+        torch.ones_like(model.weight.to_local(), dtype=torch.float32),
     )
 
     # The exact sum lies a quarter of a BF16 spacing above 1.
     with _moe_replay(model, 19 + dist.get_rank()):
         model(x / 512).sum().backward()
     grad = model.weight.grad.to_local()
-    assert grad.dtype == torch.bfloat16
-    up = grad == 1 + 1 / 128
-    assert ((grad == 1) | up).all()
-    assert up.float().mean().item() == pytest.approx(0.25, abs=0.025)
+    assert grad.dtype == torch.float32
+    assert (grad == 1 + 1 / 512).all()
     if layout.dense_replicas > 1:
-        # Replicas of an already reduced shard must round identically.
         replicas = model.weight.device_mesh.get_group("replicate")
         first = grad.clone()
         dist.broadcast(first, group=replicas, group_src=0)
@@ -222,7 +218,7 @@ def _wire_oracle(rank: int, root: Path, backend: str, world_size: int = 2) -> No
         def exchange_gradient(t: Tensor, key: RoundingKey) -> Tensor:
             rows = nn.functional.pad(t, (0, 0, 0, 1)).view(2, -1)
             draws = key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
-            rounded = accumulate_bf16(rows, None, draws)
+            rounded = pack_bf16(rows, draws)
             return rounded.float().view(-1, t.size(1))[: t.size(0)]
 
         expected = []
@@ -272,5 +268,5 @@ def test_mixed_wire_format(tmp_path: Path, backend: str) -> None:
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
-def test_hsdp_replicas_round_identically(tmp_path: Path) -> None:
+def test_hsdp_replicas_accumulate_identically(tmp_path: Path) -> None:
     run_cpu_workers(_wire_oracle, tmp_path, "gloo", 4, nprocs=4)

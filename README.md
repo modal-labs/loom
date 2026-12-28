@@ -266,7 +266,7 @@ MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer 
 
 ### Optimizer state
 
-Full fine-tuning accumulates BF16 gradients with stochastic rounding. LoRA gradients stay in FP32.
+Full fine-tuning and LoRA both accumulate parameter gradients in FP32, including when using compressed gradient communication.
 
 `--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW
 moments in pinned host memory between steps. LoRA offloads only moments.
