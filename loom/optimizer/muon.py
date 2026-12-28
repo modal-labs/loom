@@ -49,13 +49,27 @@ def muon_groups(model: nn.Module, groups: list[dict]) -> list[dict]:
     return result
 
 
+# First five quintics from Polar Express, Appendix A, Implementation 1.
+# Fold the BF16 safety factor into p(x / 1.01). https://arxiv.org/abs/2505.16932
+_POLAR_EXPRESS = tuple(
+    (a / 1.01, b / 1.01**3, c / 1.01**5)
+    for a, b, c in (
+        (8.28721201814563, -23.595886519098837, 17.300387312530933),
+        (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
+        (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
+        (3.3184196573706015, -2.488488024314874, 0.51004894012372),
+        (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
+    )
+)
+
+
 def _orthogonalize(x: Tensor) -> Tensor:
-    """Five quintic Newton-Schulz steps, separately for each matrix."""
+    """Approximate each matrix's polar factor with Polar Express."""
     tall = x.size(-2) > x.size(-1)
     if tall:
         x = x.mT
-    x = x / torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True).clamp_min_(1e-7)
-    a, b, c = 3.4445, -4.775, 2.0315
+    norm = torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True)
+    x = x / (1.01 * norm + 1e-7)
     rows, cols = x.shape[-2:]
     # QuACK mirrors off-diagonal tiles and needs 16-byte aligned strides.
     if (
@@ -66,12 +80,12 @@ def _orthogonalize(x: Tensor) -> Tensor:
     ):
         from quack.gemm_interface import gemm_add, gemm_symmetric
 
-        for _ in range(5):
+        for a, b, c in _POLAR_EXPRESS:
             gram = gemm_symmetric(x, x.mT)
             poly = gemm_symmetric(gram, gram.mT, C=gram, beta=b, alpha=c)
             x = gemm_add(poly, x, C=x, beta=a, tuned=False)
     else:
-        for _ in range(5):
+        for a, b, c in _POLAR_EXPRESS:
             gram = x @ x.mT
             poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
             x = torch.baddbmm(x, poly, x, beta=a)
