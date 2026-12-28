@@ -278,8 +278,8 @@ class ExpertBank(BlockScaledModule):
         self, pass_index: int = 0
     ) -> tuple[cute_mlp.ExpertWeight, cute_mlp.ExpertWeight]:
         if self.weight_format.is_block_scaled:
-            weight_format, _ = self.operand_formats
-            if weight_format == DType.BF16:
+            forward_dtype, _ = self.operand_formats
+            if forward_dtype == DType.BF16:
                 return decoded_operands(self)
             return self.native.get(self, pass_index)
         return self.gate_up_proj, self.down_proj
@@ -340,11 +340,11 @@ class ExpertBank(BlockScaledModule):
                 raise RuntimeError(
                     "reserve the peer workspace before using sharded experts"
                 )
-            weight_format, activation_format = self.operand_formats
+            forward_dtype, activation_format = self.operand_formats
             plan = build_moe_plan(
                 x.device,
                 activation=self.activation,
-                weight_format=weight_format,
+                forward_dtype=forward_dtype,
                 activation_format=activation_format,
                 backend=self.local_backend(),
                 save_preactivation=None,
@@ -608,13 +608,13 @@ class RoutedModel(Model):
         group = self.expert_parallel.group if self.expert_parallel is not None else None
         # Mixed native formats can share one plan and peer workspace.
         formats = {b.operand_formats for b in banks}
-        weight_format, activation_format = (
+        forward_dtype, activation_format = (
             bank.operand_formats if len(formats) == 1 else (None, None)
         )
         plan = build_moe_plan(
             bank.down_proj.device,
             group=group,
-            weight_format=weight_format,
+            forward_dtype=forward_dtype,
             activation_format=activation_format,
             backend=bank.local_backend() if peer is None else "auto",
             activation=bank.activation,

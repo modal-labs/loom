@@ -145,7 +145,7 @@ class MoEPlan:
 
     group: dist.ProcessGroup | None
     activation: MoEActivation
-    weight_format: DType | None
+    forward_dtype: DType | None
     activation_format: DType | None
     save_preactivation: DType | None
     _local_mlp: Callable[..., Tensor] | None = None
@@ -155,7 +155,7 @@ class MoEPlan:
 
     @property
     def operand_formats(self) -> tuple[DType | None, DType | None]:
-        return self.weight_format, self.activation_format
+        return self.forward_dtype, self.activation_format
 
     @property
     def backend(self) -> str:
@@ -182,7 +182,7 @@ def build_moe_plan(
     *,
     group: dist.ProcessGroup | None = None,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
-    weight_format: DType | None = None,
+    forward_dtype: DType | None = None,
     activation_format: DType | None = None,
     save_preactivation: DType | None = DType.MXFP8,
     backend: str = "auto",
@@ -197,10 +197,10 @@ def build_moe_plan(
     expert shapes from the current tensors. Compatible layers can share the
     plan. Close it on every rank after the last backward pass.
 
-    The GEMM activation format defaults to the weight format. Omit both
+    The GEMM activation format defaults to forward_dtype. Omit both
     for BF16 tensors or to infer the formats from prepared frozen weights.
-    Set weight_format=DType.MXFP8 to train with dense or packed tensors.
-    For W4A8, pass weight_format=DType.MXFP4 and activation_format=DType.MXFP8.
+    Set forward_dtype=DType.MXFP8 to train with dense or packed tensors.
+    For W4A8, pass forward_dtype=DType.MXFP4 and activation_format=DType.MXFP8.
     Built-in CUDA kernels save post-LoRA gate/up in MXFP8 by default. Choose
     BF16 for uncompressed replay or None for ordinary autograd. Set
     checkpointed_fp4 for FP4 models that checkpoint the whole layer and
@@ -208,16 +208,16 @@ def build_moe_plan(
     """
     device = torch.device(device)
     activation = MoEActivation(activation)
-    if weight_format is not None:
-        weight_format = DType(weight_format)
-        if weight_format not in (DType.BF16, DType.MXFP8, DType.MXFP4, DType.NVFP4):
-            raise ValueError(f"unsupported expert weight format: {weight_format}")
+    if forward_dtype is not None:
+        forward_dtype = DType(forward_dtype)
+        if forward_dtype not in (DType.BF16, DType.MXFP8, DType.MXFP4, DType.NVFP4):
+            raise ValueError(f"unsupported expert forward dtype: {forward_dtype}")
         activation_format = (
-            DType(activation_format) if activation_format is not None else weight_format
+            DType(activation_format) if activation_format is not None else forward_dtype
         )
-        validate_activation_format(weight_format, activation_format)
+        validate_activation_format(forward_dtype, activation_format)
     elif activation_format is not None:
-        raise ValueError("activation_format requires weight_format")
+        raise ValueError("activation_format requires forward_dtype")
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
     if group is not None and group.size() == 1:
@@ -233,7 +233,7 @@ def build_moe_plan(
         if group is None or backend == "torch":
             raise ValueError("peer routing requires CuTe and an EP group")
         peer_plan, replicas = peer._prepare(device, group)
-        if checkpointed_fp4 and weight_format == DType.MXFP4 and peer.lora_rank:
+        if checkpointed_fp4 and forward_dtype == DType.MXFP4 and peer.lora_rank:
             # A layer replay can save the post-LoRA preactivation in BF16
             # instead of both wide LoRA deltas and the activation output.
             save_preactivation = DType.BF16
@@ -251,7 +251,7 @@ def build_moe_plan(
     return MoEPlan(
         group=group,
         activation=activation,
-        weight_format=weight_format,
+        forward_dtype=forward_dtype,
         activation_format=activation_format,
         save_preactivation=save_preactivation,
         _local_mlp=local_mlp,
@@ -299,17 +299,17 @@ def run_moe(
     native = gate_up.operand_formats if isinstance(gate_up, NativePeerWeight) else None
     if native != (down.operand_formats if isinstance(down, NativePeerWeight) else None):
         raise ValueError("both expert banks must use the same native block-scaled path")
-    mx_training = plan.weight_format == DType.MXFP8 and native is None
+    mx_training = plan.forward_dtype == DType.MXFP8 and native is None
     if mx_training:
         if not isinstance(gate_up, Tensor) or not isinstance(down, Tensor):
             raise ValueError("MXFP8 training requires two tensor weights")
     else:
         grad_keys = MoEGradKeys()
         formats = native or (DType.BF16, DType.BF16)
-        if plan.weight_format is not None and plan.operand_formats != formats:
+        if plan.forward_dtype is not None and plan.operand_formats != formats:
             weight, activation = formats
             raise ValueError(
-                f"MoE plan expects {plan.weight_format} weights and {plan.activation_format} activations, "
+                f"MoE plan expects {plan.forward_dtype} weights and {plan.activation_format} activations, "
                 f"received {weight} weights and {activation} activations"
             )
         if any(
@@ -317,7 +317,7 @@ def run_moe(
             for w in (gate_up, down)
         ):
             raise ValueError(
-                "trainable packed experts require weight_format=DType.MXFP8"
+                "trainable packed experts require forward_dtype=DType.MXFP8"
             )
     if lora is not None:
         if len(lora) != (6 if plan.activation.gated else 4):
@@ -424,7 +424,7 @@ def run_moe(
         lora=lora,
         adapter_slots=adapter_slots,
         plan=view,
-        weight_format=plan.weight_format,
+        forward_dtype=plan.forward_dtype,
         grad_keys=grad_keys,
         placement=placement,
         activation=plan.activation,
@@ -486,7 +486,7 @@ def _grouped_routes(
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
         activation=plan.activation,
-        weight_format=plan.weight_format,
+        forward_dtype=plan.forward_dtype,
         save_preactivation=save,
         lora=lora,
         shared_reduced=local_a,

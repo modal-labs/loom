@@ -44,7 +44,7 @@ def _worker(rank: int, store: str) -> None:
             plan = build_moe_plan(
                 dev,
                 group=group,
-                weight_format=fmt,
+                forward_dtype=fmt,
                 save_preactivation=None,
                 peer=MoEWorkspace(
                     tokens_per_rank=t,

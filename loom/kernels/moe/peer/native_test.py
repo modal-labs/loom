@@ -57,7 +57,7 @@ def _check_peer(
     prepared = build_moe_plan(
         dev,
         group=group,
-        weight_format=DType(biased) if biased else None,
+        forward_dtype=DType(biased) if biased else None,
         activation_format=mx4_input if biased == "mxfp4" else None,
         activation=activation,
         save_preactivation=DType.MXFP8 if biased else None,

@@ -169,7 +169,7 @@ def torch_mlp(
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
-    weight_format: DType | None = None,
+    forward_dtype: DType | None = None,
     grad_keys: MoEGradKeys = MoEGradKeys(),
 ) -> Tensor:
     from ..grouped_linear import grouped_linear, shared_adapter_linear
@@ -186,7 +186,7 @@ def torch_mlp(
         )
 
     def project(rows: Tensor, weight: ExpertWeight, key: RoundingKey | None) -> Tensor:
-        if weight_format != DType.MXFP8 or not isinstance(weight, Tensor):
+        if forward_dtype != DType.MXFP8 or not isinstance(weight, Tensor):
             return _reference_projection(rows, weight, ends)
         from .weights.mxfp8_training import mxfp8_project
 
