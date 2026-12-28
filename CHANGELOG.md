@@ -2,6 +2,39 @@
 
 ## Latest
 
+### 0.4.2 (2026-12-28)
+
+**Full fine-tuning**
+
+On 8x B300, GPT-OSS-120B used 197.5 GiB/GPU of peak allocated memory with
+MXFP8 weights and BF16 AdamW moments, down from 234.2 GiB/GPU in 0.4.1.
+Throughput was nearly unchanged at 17,391 vs. 17,487 tokens/s/GPU.
+
+- Loom now accumulates parameter gradients in FP32. On Blackwell, MXFP8
+  training keeps eligible weights packed between steps and reuses them for
+  forward and backward without a separate BF16 copy.
+- AdamW uses FP32 moments by default. Set `--optimizer-moment-dtype bf16`
+  to store both moments in BF16 with stochastic rounding.
+- Use `--optimizer muon` or `MuonAdamWConfig()` for distributed Muon on
+  hidden projections and expert matrices. AdamW updates the remaining
+  parameters. Both share one learning rate through RMS matching.
+- A fused CuTe kernel for QKV short convolution sped up GLM-5.3-Flash
+  full fine-tuning by 6.15% at 256K context on 32x GB200. LoRA uses the
+  same kernel on Hopper and Blackwell.
+
+**Upgrading from 0.4.1**
+
+- The `mxfp8_a2a` option was removed. Use `--fsdp-reduce-scatter bf16_a2a`
+  to stochastically round matrix gradients to BF16 for all-to-all exchange
+  and sum them in FP32. Omit the flag for FP32 throughout.
+- MXFP8 training requires FSDP and ZeRO-1 shards to preserve complete 32×32
+  tiles. Loom now reports incompatible layouts at startup.
+- In `loom.optimizer`, `MasterAdamW` and `adam_state` are now `AdamW` and
+  `optimizer_state`. `TrainingState` still supports `torch.optim.AdamW` but
+  no longer supports `torch.optim.Adam`.
+- For custom MoE layers, move precision settings from `MoEWorkspace` to
+  `build_moe_plan(forward_dtype=..., activation_format=...)`.
+
 ### 0.4.1 (2026-12-27)
 
 - Loom now supports LoRA training for Amazon Ergo, measuring 29% MFU, 1,792
