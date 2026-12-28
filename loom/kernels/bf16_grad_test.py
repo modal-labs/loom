@@ -30,7 +30,7 @@ def test_bf16_wire_special_values(device: str) -> None:
     draws = key.draws(RoundingStream.GRAD_REDUCE_SCATTER)
     out = pack_bf16(grad[None], draws)[0]
     assert torch.equal(out[:3].view(torch.int16), grad[:3].bfloat16().view(torch.int16))
-    assert out[3].isnan()
+    assert out[3].view(torch.int16).item() == 0x7FFF
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

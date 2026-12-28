@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any, overload
 
 import torch
 from torch import Tensor
-from torch.optim.adamw import adamw
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 from ..host_memory import local_memory
-from ._config import validate_offload_fraction
+from ..kernels.rounding import RoundingDraws
+from ..numerics import DType
+from ._config import AdamWConfig, validate_offload_fraction
 from .sharding import OptimizerShard, buckets, gather_weights, local
 
 
@@ -22,6 +26,7 @@ def adam_state(
     master: bool,
     staging: str | torch.device | None = None,
     offload_optimizer_state: bool = False,
+    moment_dtype: DType | None = None,
 ) -> dict[str, Tensor]:
     """Allocate live Adam state or a dormant DCP destination with step -1."""
     offload = offload_optimizer_state and param.is_cuda
@@ -55,33 +60,48 @@ def adam_state(
                     pin_memory=offload and torch.device(device).type == "cpu",
                 )
             state["master"] = param
+        dtype = torch.bfloat16 if moment_dtype == DType.BF16 else param.dtype
         for name in names:
-            state[name] = (
-                torch.zeros_like(param, device="cpu", pin_memory=True)
-                if offload
-                else torch.zeros_like(param, device=device)
+            state[name] = torch.zeros_like(
+                param,
+                device="cpu" if offload else device,
+                dtype=dtype,
+                pin_memory=offload,
             )
     return state
 
 
-def fresh_optimizer[T: torch.optim.Adam](optimizer: T) -> T:
+def validate_checkpoint_optimizer(optimizer: torch.optim.Optimizer) -> None:
+    # Subclasses can add per-parameter state that our checkpoint templates lack.
+    if type(optimizer) not in (torch.optim.AdamW, AdamW):
+        raise TypeError(
+            "Checkpointing requires torch.optim.AdamW or loom.optimizer.AdamW, "
+            f"got {type(optimizer).__qualname__}"
+        )
+
+
+def fresh_optimizer[T: torch.optim.AdamW](optimizer: T) -> T:
     """Copy the update policy without sharing live state or parameter groups."""
     groups = [dict(group) for group in optimizer.param_groups]
     fresh = type(optimizer)(groups)
-    if isinstance(optimizer, MasterAdamW) and isinstance(fresh, MasterAdamW):
+    if isinstance(optimizer, AdamW) and isinstance(fresh, AdamW):
         # Reuse the original placement even if group settings have changed.
         fresh.shards = optimizer.shards
+        fresh.moment_dtype = optimizer.moment_dtype
+        fresh._draws = optimizer._draws
         fresh.offload_optimizer_state = optimizer.offload_optimizer_state
         fresh.offloaded = optimizer.offloaded.copy()
     return fresh
 
 
-class MasterAdamW(torch.optim.AdamW):
+class AdamW(torch.optim.AdamW):
     """Keep model parameters in the optimizer groups for replicas, FSDP and DCP.
 
     AdamW keeps FP32 masters for low-precision weights. Replicas
     own disjoint slices of the master and moments. Offloaded state lives
-    in pinned host memory between updates.
+    in pinned host memory between updates. BF16 moment storage is opt-in.
+    AdamW math and gradient scaling stay in FP32. Philox draws are indexed by
+    parameter order, update count and logical element, independent of buckets.
     Parameters without a gradient keep their previous state untouched.
     As with torch.optim, direct step() calls expect synchronized gradients.
     Loom's trainer reduces and clips the owned slices before calling step().
@@ -91,6 +111,8 @@ class MasterAdamW(torch.optim.AdamW):
         self,
         *args: Any,
         offload_optimizer_state: float = 0.0,
+        moment_dtype: DType = DType.FP32,
+        expert_offsets: dict[Tensor, int] | None = None,
         shards: dict[Tensor, OptimizerShard] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -101,6 +123,19 @@ class MasterAdamW(torch.optim.AdamW):
         # Full fine-tuning supplies a layout even when there are no replicas.
         # Adapter optimizers keep their existing moment-only offload policy.
         self.shards = shards
+        self.moment_dtype = AdamWConfig(moment_dtype=moment_dtype).moment_dtype
+        self._draws = {}
+        if self.moment_dtype == DType.BF16:
+            expert_offsets = expert_offsets or {}
+            for group in self.param_groups:
+                if group["amsgrad"] or group["maximize"]:
+                    raise ValueError("BF16 moments do not support amsgrad or maximize")
+                for p in group["params"]:
+                    self._draws[p] = _moment_draws(
+                        self.state_parameter(p),
+                        len(self._draws),
+                        expert_offsets.get(p, 0),
+                    )
         self.offloaded = self._offload_plan()
         self.discard_after_step = False
         self.gradient_multiplier: float | Tensor | None = None
@@ -127,8 +162,12 @@ class MasterAdamW(torch.optim.AdamW):
                 weight = shard.view(p) if shard else local(p)
                 master = self.needs_master(p)
                 moments = 3 if group["amsgrad"] else 2
-                copies = moments + int(self.offload_master and master)
-                sizes[p] = weight.numel() * (4 if master else p.element_size()) * copies
+                item = 4 if master else p.element_size()
+                if self.moment_dtype == DType.BF16:
+                    item = 2
+                sizes[p] = weight.numel() * (
+                    moments * item + 4 * int(self.offload_master and master)
+                )
         remaining = self.offload_optimizer_state * sum(sizes.values())
         selected = set()
         for p, nbytes in sizes.items():
@@ -167,9 +206,7 @@ class MasterAdamW(torch.optim.AdamW):
         try:
             for group in self.param_groups:
                 if group["differentiable"]:
-                    raise ValueError(
-                        "MasterAdamW does not support differentiable updates"
-                    )
+                    raise ValueError("AdamW does not support differentiable updates")
                 active = [p for p in group["params"] if p.grad is not None]
                 # Bound staging to a bucket or one large leaf.
                 for replicas, params in buckets(active, self.shards):
@@ -245,51 +282,38 @@ class MasterAdamW(torch.optim.AdamW):
                     group,
                     master=self.needs_master(p),
                     offload_optimizer_state=p in self.offloaded,
+                    moment_dtype=self.moment_dtype,
                 )
             states.append(self.state[p])
             shard = self.shards.get(p) if self.shards else None
             leaves.append(shard.view(p) if shard else local(p))
             grad = shard.view(grad) if shard else local(grad)
-            grads.append(grad.to(states[-1]["exp_avg"].dtype))
+            grads.append(grad.to(torch.float32 if self.needs_master(p) else p.dtype))
 
-        # All arithmetic is pointwise on the local shard. Keep DTensors in
-        # optimizer.state so DCP can redistribute the master and both moments.
         weights = stage("master") if "master" in states[0] else leaves
-        # Splitting a projection inside an expert bank can leave gaps between
-        # experts. Fused AdamW requires dense weights, gradients and moments.
-        if group["fused"] and self.shards:
-            for i, state in enumerate(states):
-                moment = local(state["exp_avg"])
-                if weights[i].stride() != moment.stride():
-                    if weights is leaves:
-                        weights = leaves.copy()
-                    weights[i] = torch.empty_like(moment, device=device).copy_(
-                        weights[i]
-                    )
-                if grads[i].stride() != moment.stride():
-                    grads[i] = torch.empty_like(moment, device=device).copy_(grads[i])
-        beta1, beta2 = group["betas"]
-        if self.gradient_multiplier is not None:
-            torch._foreach_mul_(grads, self.gradient_multiplier)
-        adamw(
+        steps = [state["step"] for state in states]
+        if device.type == "cuda":
+            from ..kernels.adam import adamw as update
+        else:
+            update = _adamw_cpu
+        found_inf = getattr(self, "found_inf", None)
+        grad_scale = getattr(self, "grad_scale", None)
+        if grad_scale is not None:
+            torch._foreach_div_(grads, grad_scale)
+        torch._foreach_add_(steps, 1)
+        if found_inf is not None:
+            torch._foreach_sub_(steps, found_inf)
+        update(
             weights,
             grads,
             stage("exp_avg"),
             stage("exp_avg_sq"),
-            stage("max_exp_avg_sq") if group["amsgrad"] else [],
-            [s["step"] for s in states],
-            foreach=group["foreach"],
-            capturable=group["capturable"],
-            fused=group["fused"],
-            grad_scale=getattr(self, "grad_scale", None),
-            found_inf=getattr(self, "found_inf", None),
-            amsgrad=group["amsgrad"],
-            beta1=beta1,
-            beta2=beta2,
-            lr=group["lr"],
-            weight_decay=group["weight_decay"],
-            eps=group["eps"],
-            maximize=group["maximize"],
+            steps,
+            [self._draws.get(p) for p in params],
+            self.gradient_multiplier,
+            group,
+            stage("max_exp_avg_sq") if group["amsgrad"] else None,
+            found_inf,
         )
         if weights is not leaves:
             torch._foreach_copy_(leaves, weights)
@@ -309,7 +333,9 @@ class MasterAdamW(torch.optim.AdamW):
                 entry = saved.get(key)
                 master = self.needs_master(p)
                 offload = p in self.offloaded
-                if not entry or not (offload or master):
+                if not entry or not (
+                    offload or master or self.moment_dtype == DType.BF16
+                ):
                     continue
                 if master and "master" not in entry:
                     raise ValueError("AdamW checkpoint is missing the FP32 master")
@@ -318,18 +344,99 @@ class MasterAdamW(torch.optim.AdamW):
                 for name, value in entry.items():
                     if name == "step":
                         continue
+                    # Checkpoints store the values. The destination chooses their precision.
+                    dtype = (
+                        torch.float32
+                        if name == "master"
+                        else self.moment_dtype.as_torch()
+                    )
                     if offload and (name != "master" or self.offload_master):
-                        if not local(value).is_pinned():
+                        if value.dtype != dtype or not local(value).is_pinned():
                             with local_memory(p.device):
                                 value = torch.empty_like(
-                                    value, device="cpu", pin_memory=True
+                                    value, device="cpu", dtype=dtype, pin_memory=True
                                 ).copy_(value)
                     else:
-                        value = value.to(
-                            device=p.device,
-                            dtype=torch.float32 if master else p.dtype,
-                        )
+                        value = value.to(device=p.device, dtype=dtype)
                     restored[p][name] = value
         super().load_state_dict({**state_dict, "state": saved})
         for p, entry in restored.items():
             self.state[p].update(entry)
+
+
+def _moment_draws(
+    owner: Tensor, index: int, offset: int
+) -> tuple[int, int, tuple[int, ...]]:
+    """Shard placement and skipped leaves must not change another element's draws."""
+    key = (index + 1) << 32
+    # The caller supplies the start of the contiguous EP interval. Add the
+    # offsets of FSDP and optimizer shards within that interval.
+    if not isinstance(owner, DTensor):
+        return key, offset, ()
+    size, start = compute_local_shape_and_global_offset(
+        owner.shape, owner.device_mesh, owner.placements
+    )
+    strides = tuple(math.prod(owner.shape[i + 1 :]) for i in range(owner.ndim))
+    offset += sum(a * b for a, b in zip(start, strides, strict=True))
+    # Leading-axis shards occupy a contiguous interval of Philox counters.
+    return key, offset, () if size[1:] == owner.shape[1:] else strides
+
+
+def _adamw_cpu(
+    weights: list[Tensor],
+    grads: list[Tensor],
+    ms: list[Tensor],
+    vs: list[Tensor],
+    steps: list[Tensor],
+    draws: list[tuple[int, int, tuple[int, ...]] | None],
+    scale: float | Tensor | None,
+    group: dict,
+    maxima: list[Tensor] | None,
+    found_inf: Tensor | None,
+) -> None:
+    if found_inf is not None and found_inf.item():
+        return
+    b1, b2 = group["betas"]
+    lr, eps = group["lr"], group["eps"]
+    decay = 1 - lr * group["weight_decay"]
+    for i, master in enumerate(weights):
+        if not master.numel():
+            continue
+        g = grads[i] if scale is None else grads[i] * scale
+        if group["maximize"]:
+            g = -g
+        # FP32 moments update in place. BF16 stores round after the master update.
+        avg = ms[i].to(master.dtype).lerp_(g, 1 - b1)
+        sq = vs[i].to(master.dtype).mul_(b2).addcmul_(g, g, value=1 - b2)
+        denom = sq
+        if maxima is not None:
+            denom = torch.maximum(maxima[i], sq, out=maxima[i])
+        t = int(steps[i].item())
+        denom = denom.sqrt().div_(math.sqrt(1 - b2**t)).add_(eps)
+        master.mul_(decay).addcdiv_(avg, denom, value=-lr / (1 - b1**t))
+        if (draw := draws[i]) is not None:
+            _store_bf16_moments(ms[i], vs[i], avg, sq, steps[i], draw)
+
+
+def _store_bf16_moments(
+    m: Tensor,
+    v: Tensor,
+    avg: Tensor,
+    sq: Tensor,
+    step: Tensor,
+    draws: tuple[int, int, tuple[int, ...]],
+) -> None:
+    key, offset, strides = draws
+    rng = RoundingDraws(step, key)
+    if strides:
+        # Column shards skip the counters belonging to the other ranks.
+        span = 1 + sum((s - 1) * k for s, k in zip(m.shape, strides, strict=True))
+        words = rng.words((span,), offset=offset)
+        noise = words.as_strided(m.shape, strides)
+    else:
+        noise = rng.words(m.shape, offset=offset)
+    for out, value, bits in ((m, avg, noise & 0xFFFF), (v, sq, noise >> 16)):
+        raw = value.view(torch.int32)
+        rounded = (raw >> 16) + (bits < (raw & 0xFFFF))
+        rounded.masked_fill_(value.isnan(), 0x7FFF)
+        out.copy_(rounded.to(torch.int16).view(torch.bfloat16))

@@ -8,7 +8,7 @@ import torch
 from loom._testing import build_test_gpt_oss, hf_state_dict
 from loom.checkpoint import load_adapter, save_adapter
 from loom.layers.lora_config import LoRAConfig
-from loom.optimizer.adam import MasterAdamW
+from loom.optimizer.adam import AdamW
 
 safetensors = pytest.importorskip("safetensors.torch")
 
@@ -241,9 +241,7 @@ def test_broad_adapter_matches_independently_merged_hf_model_and_round_trips(
         load_adapter(attention, tmp_path, **BASE)
 
 
-def _random_step(
-    optimizer: MasterAdamW, params: list[torch.nn.Parameter], seed: int
-) -> None:
+def _random_step(optimizer: AdamW, params: list[torch.nn.Parameter], seed: int) -> None:
     generator = torch.Generator().manual_seed(seed)
     for p in params:
         p.grad = torch.randn(p.shape, generator=generator).to(p)
@@ -264,7 +262,7 @@ def test_saved_optimizer_state_resumes_fp32_masters(
         p.data = p.data.bfloat16()
     idle, *stepped = params
     cuda = device == "cuda"
-    optimizer = MasterAdamW(
+    optimizer = AdamW(
         params, lr=0.01, fused=cuda, offload_optimizer_state=0.5 if cuda else 0
     )
     _random_step(optimizer, stepped, 0)
@@ -310,8 +308,9 @@ def test_saved_optimizer_state_resumes_fp32_masters(
         load_adapter(model, tmp_path, optimizer=optimizer, optimizer_state=True, **BASE)
     with pytest.raises(ValueError, match="requires the optimizer"):
         load_adapter(model, tmp_path, optimizer_state=True, **BASE)
-    with pytest.raises(TypeError, match="AdamW"):
-        save_adapter(model, tmp_path, optimizer=torch.optim.SGD(params), **BASE)
+    for cls in (torch.optim.Adam, torch.optim.SGD):
+        with pytest.raises(TypeError, match="AdamW"):
+            save_adapter(model, tmp_path, optimizer=cls(params), **BASE)
     assert all(torch.equal(p, b) for p, b in zip(params, before, strict=True))
     assert all(int(optimizer.state[p]["step"]) == 1 for p in params)
 

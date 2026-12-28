@@ -33,13 +33,12 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
-from torch.optim import Adam, AdamW
 
 from .adapters import AdapterSlot, agree_on_adapter
 from .layers import LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.lora_config import LoRAConfig
-from .optimizer.adam import MasterAdamW, adam_state
+from .optimizer.adam import AdamW, adam_state, validate_checkpoint_optimizer
 from .parallelism import ExpertParallel, expert_shards
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")
@@ -311,27 +310,23 @@ def _adam_states(
     optimizer: torch.optim.Optimizer, params: Mapping[str, Tensor], *, empty: bool
 ) -> dict[str, dict[str, Tensor]]:
     """Each leaf's AdamW state. A leaf that never stepped has zero moments at step 0."""
-    if type(optimizer) not in (Adam, AdamW, MasterAdamW):
-        raise TypeError(
-            "Adapter optimizer state supports torch.optim.Adam, AdamW and Loom "
-            f"MasterAdamW only, got {type(optimizer).__qualname__}"
-        )
+    validate_checkpoint_optimizer(optimizer)
     groups = {p: group for group in optimizer.param_groups for p in group["params"]}
-    if isinstance(optimizer, MasterAdamW) and not empty:
+    if isinstance(optimizer, AdamW) and not empty:
         # Snapshot copies of host moments read them directly on the CPU.
         optimizer.synchronize_offload()
     states = {}
     for key, param in params.items():
         if param not in groups:
             raise ValueError(f"The optimizer does not train {key}")
-        master = isinstance(optimizer, MasterAdamW) and optimizer.needs_master(param)
+        master = isinstance(optimizer, AdamW) and optimizer.needs_master(param)
         if empty:
             state = adam_state(
                 param,
                 groups[param],
                 master=master,
                 staging=param.device,
-                offload_optimizer_state=isinstance(optimizer, MasterAdamW)
+                offload_optimizer_state=isinstance(optimizer, AdamW)
                 and param in optimizer.offloaded,
             )
         elif not (state := optimizer.state.get(param)):

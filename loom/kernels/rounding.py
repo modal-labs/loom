@@ -20,12 +20,6 @@ from torch import Tensor, nn
 
 PHILOX_ROUNDS = 7
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
-
 
 @unique
 class RoundingStream(IntEnum):
@@ -35,37 +29,6 @@ class RoundingStream(IntEnum):
     EXPERT_DY = 0x11  # Cast expert projection output gradients to MXFP8.
     LINEAR_DY = 0x12  # Cast dense projection output gradients to MXFP8.
     GRAD_REDUCE_SCATTER = 0x20  # Pack gradients for FSDP or ZeRO-1.
-
-
-if triton is not None:
-    _ROUNDS = tl.constexpr(PHILOX_ROUNDS)
-
-    @triton.jit
-    def philox_words(key: tl.tuple, block: tl.tensor) -> tl.tensor:
-        seed = tl.load(key[0]) ^ key[1].to(tl.uint64)
-        a, b, c, d = tl.randint4x(seed, block.to(tl.uint64), n_rounds=_ROUNDS)
-        # Interleave the counter's four words in logical element order.
-        return tl.join(tl.join(a, c), tl.join(b, d))
-
-    @triton.jit
-    def pack_e4m3_sr(
-        x0: tl.tensor,
-        x1: tl.tensor,
-        x2: tl.tensor,
-        x3: tl.tensor,
-        state: tl.tuple,
-        block: tl.tensor,
-    ) -> tl.tensor:
-        # One Philox block supplies four packed FP8 conversions on Blackwell.
-        words = philox_words(state, block).reshape(x0.shape)
-        return tl.inline_asm_elementwise(
-            "cvt.rs.satfinite.e4m3x4.f32 $0, {$4,$3,$2,$1}, $5;",
-            constraints="=r,f,f,f,f,r",
-            args=[x0, x1, x2, x3, words],
-            dtype=tl.uint32,
-            is_pure=True,
-            pack=1,
-        )
 
 
 @lru_cache(maxsize=32768)
@@ -92,6 +55,9 @@ class RoundingDraws:
         return self.seed, self.stream_id
 
     def uniform(self, shape: tuple[int, ...], *, offset: int = 0) -> Tensor:
+        return (self.words(shape, offset=offset) >> 8).float() * 2.0**-24
+
+    def words(self, shape: tuple[int, ...], *, offset: int = 0) -> Tensor:
         """CPU reference, one word per element starting at the logical offset."""
         if self.seed.device.type != "cpu":
             raise ValueError("expected CPU draws")
@@ -115,7 +81,7 @@ class RoundingDraws:
             k0 = (k0 + 0x9E3779B9) & mask
             k1 = (k1 + 0xBB67AE85) & mask
         bits = torch.stack((a, b, c, d), dim=1).flatten()[skip : skip + n]
-        return ((bits >> 8).float() * 2.0**-24).view(shape)
+        return bits.view(shape)
 
 
 def microstep_seed(run_seed: int, micro_step: int) -> int:

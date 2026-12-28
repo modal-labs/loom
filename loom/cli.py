@@ -6,7 +6,7 @@ import argparse
 
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .numerics import DType
-from .optimizer._config import validate_offload_fraction
+from .optimizer._config import AdamWConfig, validate_offload_fraction
 from .parallelism import Parallelism
 from .train import (
     DEFAULT_HEAD_CHUNK_SIZE,
@@ -120,6 +120,13 @@ def add_training_arguments(
         help="full fine-tuning GEMMs (mxfp8 requires --lora-rank 0 and Blackwell)",
     )
     parser.add_argument(
+        "--optimizer-moment-dtype",
+        type=DType,
+        choices=(DType.FP32, DType.BF16),
+        default=DType.FP32,
+        help="AdamW moment storage (bf16 uses stochastic rounding and requires --lora-rank 0)",
+    )
+    parser.add_argument(
         "--offload-optimizer-state",
         metavar="FRACTION",
         type=_offload_fraction,
@@ -146,6 +153,14 @@ def add_moe_graph_argument(parser: argparse.ArgumentParser) -> None:
             "0 disables). Larger microbatches and unsupported models run eagerly."
         ),
     )
+
+
+def optimizer_from_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> AdamWConfig:
+    if args.lora_rank and args.optimizer_moment_dtype != DType.FP32:
+        parser.error("--optimizer-moment-dtype bf16 requires --lora-rank 0")
+    return AdamWConfig(moment_dtype=args.optimizer_moment_dtype)
 
 
 def add_checkpoint_arguments(

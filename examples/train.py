@@ -27,6 +27,7 @@ from loom.cli import (
     add_parallelism_arguments,
     add_training_arguments,
     aligned_document_width,
+    optimizer_from_args,
     parallelism_from_args,
 )
 from loom.engine import Microbatch
@@ -74,6 +75,7 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         training_precision=args.training_precision,
         expert_grad_rounding=args.expert_grad_rounding,
         activation_checkpointing=args.activation_checkpointing,
+        optimizer=args.optimizer,
         offload_optimizer_state=args.offload_optimizer_state,
         moe_cuda_graph_max_tokens=args.moe_cuda_graph_max_tokens,
         fsdp_reduce_scatter=args.fsdp_reduce_scatter,
@@ -161,6 +163,8 @@ def _run_steps(
                         moe_cuda_graph_max_tokens=trainer.moe_cuda_graph_max_tokens,
                         requested_moe_cuda_graph_max_tokens=config.moe_cuda_graph_max_tokens,
                         activation_checkpointing=args.activation_checkpointing,
+                        optimizer=config.optimizer.name,
+                        optimizer_moment_dtype=args.optimizer_moment_dtype,
                         offload_optimizer_state=config.offload_optimizer_state,
                         **precision_metrics,
                         **metrics,
@@ -293,6 +297,7 @@ def main() -> None:
     preset = PRESETS[args.model]
     if args.training_precision == DType.MXFP8 and args.lora_rank:
         parser.error("MXFP8 training requires --lora-rank 0")
+    args.optimizer = optimizer_from_args(parser, args)
     if args.lr is None:
         args.lr = 1e-3 if args.lora_rank else 1e-5
     if args.lora_rank:

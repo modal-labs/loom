@@ -18,14 +18,18 @@ from torch.distributed.checkpoint.state_dict import (
 )
 from torch.distributed.fsdp import FullyShardedDataParallel
 from torch.distributed.tensor import DeviceMesh, DTensor, Shard
-from torch.optim import Adam, AdamW
 
 from .block_scaled_tensor import _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
 from .optimizer.accumulation import full_fine_tuning
-from .optimizer.adam import MasterAdamW, adam_state, fresh_optimizer
+from .optimizer.adam import (
+    AdamW,
+    adam_state,
+    fresh_optimizer,
+    validate_checkpoint_optimizer,
+)
 from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
 from .parallelism import expert_shards
 
@@ -34,28 +38,22 @@ from .parallelism import expert_shards
 class TrainingState:
     """Pass {"train": TrainingState(...)} to DCP save/load on every rank.
 
-    Supports PyTorch Adam, AdamW and Loom's FP32 master variant. To resume an
-    older mixed-adapter checkpoint with absent moment keys,
-    load into a fresh optimizer with DefaultLoadPlanner(allow_partial_load=True).
+    Supports PyTorch and Loom AdamW. To resume an older mixed-adapter
+    checkpoint with absent moment keys, load into a fresh optimizer with
+    DefaultLoadPlanner(allow_partial_load=True).
     """
 
     model: nn.Module
-    optimizer: Adam
+    optimizer: torch.optim.AdamW
     step: int = 0
 
     def __post_init__(self) -> None:
-        # Subclasses can use additional per-parameter state. Never let DCP
-        # discover an unknown schema by stepping the live optimizer.
-        if type(self.optimizer) not in (Adam, AdamW, MasterAdamW):
-            raise TypeError(
-                "TrainingState supports torch.optim.Adam, AdamW and Loom MasterAdamW "
-                f"only, got {type(self.optimizer).__qualname__}"
-            )
+        validate_checkpoint_optimizer(self.optimizer)
 
-    def _adam_template(self, *, moments: bool) -> Adam:
+    def _adam_template(self, *, moments: bool) -> torch.optim.AdamW:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
-        if moments and isinstance(self.optimizer, MasterAdamW):
+        if moments and isinstance(self.optimizer, AdamW):
             # DCP reads pinned state directly, outside the CUDA streams.
             self.optimizer.synchronize_offload()
         shadow = fresh_optimizer(self.optimizer)
@@ -74,10 +72,10 @@ class TrainingState:
 
                 # Preserve the optimizer's sharding on load, including when
                 # the destination for every FP32 state tensor is on the host.
-                offload = isinstance(shadow, MasterAdamW) and param in shadow.offloaded
-                master = isinstance(shadow, MasterAdamW) and shadow.needs_master(param)
+                offload = isinstance(shadow, AdamW) and param in shadow.offloaded
+                master = isinstance(shadow, AdamW) and shadow.needs_master(param)
                 host_master = offload and shadow.offload_master
-                if isinstance(shadow, MasterAdamW):
+                if isinstance(shadow, AdamW):
                     param = shadow.state_parameter(param)
                 device = (
                     "cpu"
@@ -91,6 +89,7 @@ class TrainingState:
                         master=master,
                         staging=device,
                         offload_optimizer_state=offload,
+                        moment_dtype=getattr(shadow, "moment_dtype", None),
                     )
                 )
         return shadow
@@ -183,7 +182,7 @@ class TrainingState:
                 continue
             owner = value
             weight = value
-            if isinstance(self.optimizer, MasterAdamW) and name in moments:
+            if isinstance(self.optimizer, AdamW) and name in moments:
                 owner = self.optimizer.state_parameter(value)
                 if full and self.optimizer.needs_master(value):
                     weight = owner
@@ -199,7 +198,7 @@ class TrainingState:
 
     def _masters(self) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None]]:
         opt = self.optimizer
-        if not isinstance(opt, MasterAdamW) or not full_fine_tuning(self.model):
+        if not isinstance(opt, AdamW) or not full_fine_tuning(self.model):
             return
         trained = {p for group in opt.param_groups for p in group["params"]}
         shards = opt.shards or {}

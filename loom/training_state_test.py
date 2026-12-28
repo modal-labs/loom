@@ -11,7 +11,8 @@ from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import Microbatch
 from loom.layers.lora_config import LoRAConfig
-from loom.optimizer.adam import MasterAdamW
+from loom.numerics import DType
+from loom.optimizer import AdamW, AdamWConfig
 from loom.parallelism import Parallelism
 from loom.train import Trainer, training_optimizer
 from loom.training_state import TrainingState
@@ -38,7 +39,8 @@ def _cuda_resume(rank: int, root: Path) -> None:
         device_id=device,
     )
     try:
-        _check_master_resharding(root, device)
+        for moment_dtype in (DType.FP32, DType.BF16):
+            _check_master_resharding(root, device, moment_dtype)
         for fsdp in (1, 2):
             model = torch.nn.Linear(4, 4, device=device)
             table = shared_pinned_like(
@@ -76,9 +78,9 @@ def test_dcp_offloaded_moments_and_shared_table_single_writer(tmp_path: Path) ->
     torch.multiprocessing.spawn(_cuda_resume, args=(tmp_path,), nprocs=2)
 
 
-@pytest.mark.parametrize("optimizer", [torch.optim.Adam, torch.optim.AdamW])
+@pytest.mark.parametrize("optimizer", [torch.optim.AdamW, AdamW])
 def test_snapshot_does_not_advance_fresh_optimizer(
-    optimizer: type[torch.optim.Adam],
+    optimizer: type[torch.optim.AdamW],
 ) -> None:
     model = torch.nn.Linear(2, 2)
     opt = optimizer(model.parameters())
@@ -95,10 +97,11 @@ def test_unknown_optimizer_schema_is_rejected_without_stepping() -> None:
         pass
 
     model = torch.nn.Linear(2, 2)
-    optimizer = CustomAdamW(model.parameters())
-    with pytest.raises(TypeError, match="CustomAdamW"):
-        TrainingState(model, optimizer)
-    assert not optimizer.state
+    for cls in (torch.optim.Adam, CustomAdamW):
+        optimizer = cls(model.parameters())
+        with pytest.raises(TypeError, match=cls.__name__ + "$"):
+            TrainingState(model, optimizer)  # ty: ignore[invalid-argument-type]
+        assert not optimizer.state
 
 
 @_single_process_dcp
@@ -134,10 +137,10 @@ def test_dcp_requires_matching_max_lora_config() -> None:
     source = build_test_gpt_oss(max_lora_config=LoRAConfig(5, train_mlp=False))
     target = build_test_gpt_oss(max_lora_rank=5)
     state = TrainingState(
-        source, torch.optim.Adam(source.parameters())
+        source, torch.optim.AdamW(source.parameters())
     ).model_state_dict()
     with pytest.raises(ValueError, match="maximum LoRA configuration"):
-        TrainingState(target, torch.optim.Adam(target.parameters())).load_state_dict(
+        TrainingState(target, torch.optim.AdamW(target.parameters())).load_state_dict(
             state
         )
 
@@ -351,11 +354,14 @@ def test_dcp_restores_fractional_offload(tmp_path: Path) -> None:
         source = resumed
 
 
-def _check_master_resharding(root: Path, device: torch.device) -> None:
+def _check_master_resharding(
+    root: Path, device: torch.device, moment_dtype: DType
+) -> None:
     """Resume the same sub-BF16 update across replicas and uneven FSDP shards."""
 
     def state(fsdp: int) -> TrainingState:
-        model = torch.nn.Linear(3, 5, bias=False, dtype=torch.bfloat16, device=device)
+        # ZeRO splits the columns, while FSDP splits rows unevenly.
+        model = torch.nn.Linear(4, 5, bias=False, dtype=torch.bfloat16, device=device)
         torch.nn.init.ones_(model.weight)
         layout = Parallelism(num_gpus=2, fsdp=fsdp)
         return TrainingState(
@@ -364,6 +370,7 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
                 device,
                 1e-3,
                 parallelism=layout,
+                optimizer=AdamWConfig(moment_dtype=moment_dtype),
                 offload_optimizer_state=fsdp > 1,
             )
         )
@@ -371,14 +378,14 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
     def update(job: TrainingState) -> None:
         job.optimizer.zero_grad(set_to_none=True)
         job.model(
-            torch.ones(1, 3, dtype=torch.bfloat16, device=device)
+            torch.ones(1, 4, dtype=torch.bfloat16, device=device)
         ).sum().backward()
         job.optimizer.step()
         job.step += 1
 
     def full(job: TrainingState) -> dict[str, torch.Tensor]:
         p = next(job.model.parameters())
-        assert isinstance(job.optimizer, MasterAdamW)
+        assert isinstance(job.optimizer, AdamW)
         job.optimizer.synchronize_offload()
         if job.optimizer.shards:
             master = job.optimizer.state[p]["master"]
@@ -395,6 +402,8 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
                 t = t.to(device)
             assert t.device == device
             tensors[name] = t.full_tensor() if isinstance(t, DTensor) else t
+        assert tensors["exp_avg"].dtype == moment_dtype.as_torch()
+        assert tensors["exp_avg_sq"].dtype == moment_dtype.as_torch()
         return tensors
 
     source = state(1)
@@ -403,7 +412,7 @@ def _check_master_resharding(root: Path, device: torch.device) -> None:
     assert torch.all(full(source)["weight"] == 1)
     assert torch.all(full(source)["master"] < 1)
     for degree in (2, 1):
-        path = root / f"master-fsdp-{degree}"
+        path = root / f"master-fsdp-{degree}-{moment_dtype}"
         dcp.save({"train": source}, checkpoint_id=path)
         resumed = state(degree)
         dcp.load({"train": resumed}, checkpoint_id=path)
@@ -424,7 +433,8 @@ def _fsdp_resume(rank: int, root: Path) -> None:
         "gloo", init_method=(root / "store").as_uri(), rank=rank, world_size=2
     )
     try:
-        _check_master_resharding(root, torch.device("cpu"))
+        for moment_dtype in (DType.FP32, DType.BF16):
+            _check_master_resharding(root, torch.device("cpu"), moment_dtype)
 
         def state(*, sharded: bool) -> TrainingState:
             # Odd adapter ranks exercise uneven parameter and moment shards.

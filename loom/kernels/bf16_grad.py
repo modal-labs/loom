@@ -11,7 +11,7 @@ try:
     import triton
     import triton.language as tl
 
-    from .rounding import philox_words
+    from .sr_triton import bf16_from_pairs, philox_words
 except ImportError:
     triton = None
 
@@ -53,12 +53,11 @@ if triton is not None:
         valid = (col >= 0) & (col < cols)
         value = tl.load(Grad + row * stride + col, valid, 0)
         first = base // 4 + start // 4 + tl.arange(0, BLOCK // 4)
-        words = philox_words(State, first).reshape(BLOCK)
-        bits = value.to(tl.uint32, bitcast=True)
-        # Adding 65535 - draw carries into the BF16 bits iff low16 > draw.
-        rounded = (bits + ((~words.to(tl.uint32)) >> 16)) >> 16
-        rounded = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, 0x7FC0, rounded)
-        result = rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+        seed = tl.load(State[0]) ^ State[1].to(tl.uint64)
+        words = philox_words(seed, first).reshape(BLOCK)
+        # The wire format uses the high half of one word per element.
+        lo, hi = tl.split(words.reshape(BLOCK // 2, 2))
+        result = bf16_from_pairs(value, (lo >> 16) | (hi & 0xFFFF0000))
         tl.store(Out + row * out_stride + col, result, valid)
 
 
@@ -82,7 +81,7 @@ def pack_bf16(
         bits = grad.view(torch.int32)
         draws = rounding.uniform(grad.shape)
         rounded = (bits >> 16) + (draws < (bits & 0xFFFF) * (2.0**-16))
-        rounded.masked_fill_(grad.isnan(), 0x7FC0)
+        rounded.masked_fill_(grad.isnan(), 0x7FFF)
         return out.copy_(rounded.to(torch.int16).view(torch.bfloat16))
 
     if triton is None:
