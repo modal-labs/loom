@@ -15,8 +15,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..flops import FlopBatch, FlopCount
 from ..kernels.attention.cp.exchange import HaloExchange
-from ..kernels.attention.recurrent.scan import delta_rule, document_offsets
-from ..kernels.attention.short_conv import QKVConv
+from ..kernels.attention.recurrent.scan import delta_rule
 from .adapter_routing import checkpoint_adapter_context, current_adapter_routing
 from .context import SegmentedShard, TokenLayout
 from .linear import (
@@ -42,21 +41,6 @@ class GatedDeltaConfig(Protocol):
     linear_conv_kernel_dim: int
     rms_norm_eps: float
     hidden_act: str
-
-
-@lru_cache(maxsize=8)
-def _conv_positions(
-    cu: Tensor,
-    tokens: int,
-    prefix: int,
-    stream: torch.cuda.Stream,
-    _inference: bool,
-) -> Tensor:
-    # RoPE IDs can be offset or clipped. Only physical document boundaries
-    # determine which taps are visible. The first local document may span ranks.
-    row = torch.arange(tokens, device=stream.device, dtype=torch.int32)
-    doc = torch.bucketize(row, cu[1:], right=True)
-    return row - torch.where(doc == 0, -prefix, cu[doc])
 
 
 @lru_cache(maxsize=8)
@@ -139,23 +123,28 @@ def delta_scan(
         else:
             lengths = (tokens,)
 
+    from ..kernels.attention.qkv_conv import qkv_conv
+
+    documents, prefix = lengths, None
     if context is not None:
-        cu, cpu = context.cu_seqlens, context.cu_seqlens_cpu
-        assert cu is not None and cpu is not None
-    else:
-        cu, cpu = document_offsets(lengths, qkv.device)
-    (q, k, v), kv_update_major = _convolve(
+        # Contiguous shards share just one halo, which may start in a
+        # different document. Only its trailing prefix rows are visible.
+        assert context.cu_seqlens_cpu is not None
+        documents = tuple(context.cu_seqlens_cpu.diff().tolist())
+        prefix = context.pre_num_conv_tokens or 0
+    exchange = HaloExchange(
+        layout.cp, weight.size(-1) - 1, widths=lengths if group is not None else ()
+    )
+    gdp_heads = channels[0] // key_dim if num_householder else 0
+    q, k, v = qkv_conv(
         qkv,
         weight,
-        channels,
-        HaloExchange(
-            layout.cp, weight.size(-1) - 1, widths=lengths if group is not None else ()
-        ),
-        context,
-        cu,
-        cpu,
+        widths=channels,
+        documents=documents,
+        exchange=exchange,
         silu=num_householder is None,
-        gdp_heads=channels[0] // key_dim if num_householder else 0,
+        gdp_heads=gdp_heads,
+        prefix=prefix,
     )
     q, k, v = (
         q.unflatten(-1, (-1, key_dim)),
@@ -179,73 +168,8 @@ def delta_scan(
         context=context,
         num_householder=num_householder,
         recompute_gdp=recompute_gdp,
-        kv_update_major=kv_update_major,
+        kv_update_major=bool(gdp_heads),
     )
-
-
-def _convolve(
-    qkv: Tensor,
-    weight: Tensor,
-    widths: tuple[int, int, int],
-    exchange: HaloExchange,
-    context: FLACPContext | None,
-    cu: Tensor,
-    cpu: Tensor,
-    *,
-    silu: bool,
-    gdp_heads: int,
-) -> tuple[tuple[Tensor, ...], bool]:
-    if (
-        not weight.requires_grad
-        and all(w % 128 == 0 for w in widths)
-        and weight.size(-1) <= 8
-    ):
-        positions = (
-            cu
-            if exchange.widths
-            else _conv_positions(
-                cu,
-                qkv.size(1),
-                (context.pre_num_conv_tokens or 0) if context is not None else 0,
-                torch.cuda.current_stream(qkv.device),
-                torch.is_inference_mode_enabled(),
-            )
-        )
-        return QKVConv.apply(
-            qkv.contiguous(),
-            positions,
-            weight.contiguous(),
-            widths,
-            exchange,
-            silu,
-            gdp_heads,
-        ), bool(gdp_heads)
-
-    from fla.modules.causal_conv1d import causal_conv1d
-
-    initial_state = None
-    halo = exchange.fetch(qkv)
-    if halo is not None:
-        if context is None:
-            initial_state = F.pad(halo.transpose(1, 2), (1, 0))
-        else:
-            # Only the first local document can inherit taps on an uneven shard.
-            assert context.pre_num_conv_tokens is not None
-            n = min(context.pre_num_conv_tokens, exchange.size)
-            initial_state = F.pad(
-                halo[:, exchange.size - n :].transpose(1, 2),
-                (exchange.size + 1 - n, 0, 0, 0, 0, len(cu) - 2),
-            )
-    convolve = cast(Callable[..., tuple[Tensor, Tensor | None]], causal_conv1d)
-    mixed, _ = convolve(
-        qkv,
-        weight.squeeze(1),
-        activation="silu" if silu else None,
-        initial_state=initial_state,
-        cu_seqlens=cu,
-        cu_seqlens_cpu=cpu,
-    )
-    return mixed.split(widths, -1), False
 
 
 def gated_norm(

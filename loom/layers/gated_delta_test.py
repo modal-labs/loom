@@ -8,16 +8,15 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from torch.nn import functional as F
 
 from loom.engine import PackedDocuments, _deterministic_training
-from loom.kernels.attention.cp.exchange import HaloExchange
 from loom.kernels.attention.cp.layout import document_zigzag_spans
-from loom.kernels.attention.recurrent.scan import document_offsets
 from loom.parallelism import ContextShard, ContiguousShard
 
 from .adapter_routing import AdapterRouting, use_adapter_routing
 from .context import TokenLayout
-from .gated_delta import GatedDeltaNet, _convolve, gated_norm
+from .gated_delta import GatedDeltaNet, gated_norm
 from .linear import LoRALinear
 
 
@@ -82,8 +81,8 @@ def _compare(rank: int, group: dist.ProcessGroup | None) -> None:
         actual = layer(local, layout)
         actual.backward(dy[:, owned].to(device))
         torch.testing.assert_close(actual.detach(), prediction, rtol=0, atol=0)
-        # LoRA freezes the convolution. Check the saved SiLU preactivation
-        # path against FLA, including the halo adjoint across the CP split.
+        # Freezing the convolution for LoRA must preserve the output and
+        # input gradient, including the halo adjoint across the CP split.
         layer.conv1d.requires_grad_(False)
         # Nonzero RoPE offsets must not expose the preceding document's taps.
         packed.position_ids.add_(11)
@@ -195,6 +194,65 @@ def test_packed_gated_delta() -> None:
     _compare(0, None)
 
 
+def _qkv(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    widths: tuple[int, int, int],
+    docs: tuple[int, ...] | None = None,
+    silu: bool = True,
+) -> torch.Tensor:
+    from loom.kernels.attention.qkv_conv import qkv_conv
+
+    out = qkv_conv(x, w, widths=widths, documents=docs, silu=silu)
+    return torch.cat(out, -1)
+
+
+@pytest.mark.gpu(sm_min=90)
+@pytest.mark.parametrize(
+    "taps,widths",
+    [(1, (32, 32, 48)), (3, (129, 65, 97)), (4, (128, 256, 384)), (8, (64, 64, 96))],
+)
+@_deterministic_training()
+def test_qkv_conv(taps: int, widths: tuple[int, int, int]) -> None:
+    torch.manual_seed(814)
+    docs = (1, 13, 14, 32, 65)
+    x = torch.randn(1, sum(docs), sum(widths), device="cuda", dtype=torch.bfloat16)
+    x.requires_grad_()
+    w = x.new_empty(sum(widths), 1, taps).normal_().requires_grad_()
+    dy = torch.randn_like(x)
+    y = _qkv(x, w, widths, docs)
+    alone = _qkv(x[:, -docs[-1] :], w, widths)
+    assert torch.equal(y[:, -docs[-1] :].view(torch.int16), alone.view(torch.int16))
+    grads = torch.autograd.grad(y, (x, w), dy)
+    replay = torch.autograd.grad(_qkv(x, w, widths, docs), (x, w), dy)
+    for a, b in zip(grads, replay, strict=True):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+    # Independent FP32 reference with zero history at each document boundary.
+    windows = [
+        F.pad(d, (0, 0, taps - 1, 0)).unfold(1, taps, 1)
+        for d in x.float().split(docs, 1)
+    ]
+    ref = F.silu((torch.cat(windows, 1) * w.float().squeeze(1)).sum(-1))
+    expected = torch.autograd.grad(ref, (x, w), dy.float())
+    for got, want in zip((y, *grads), (ref.to(y.dtype), *expected), strict=True):
+        assert (got.float() - want.float()).norm() < 5e-4 * want.float().norm()
+
+
+@pytest.mark.gpu(sm_min=90)
+def test_qkv_conv_ignores_overflow_in_padding() -> None:
+    # Only the first padded row overflows. Its gradient must remain zero.
+    x = torch.full((1, 1, 384), 2.0**100, device="cuda", dtype=torch.bfloat16)
+    w = x.new_zeros(384, 1, 4)
+    w[..., 2] = 2.0**30
+    y = _qkv(x.requires_grad_(), w.requires_grad_(), (128, 128, 128))
+    dx, dw = torch.autograd.grad(y.sum(), (x, w))
+    expected = torch.zeros_like(w)
+    expected[..., 3] = 2.0**99  # SiLU'(0) = 1/2.
+    assert not y.count_nonzero() and not dx.count_nonzero()
+    assert torch.equal(dw, expected)
+
+
 @pytest.mark.gpu(sm_min=90)
 @pytest.mark.parametrize("trainable", [False, True])
 def test_fp32_taps_are_fused(trainable: bool) -> None:
@@ -203,17 +261,10 @@ def test_fp32_taps_are_fused(trainable: bool) -> None:
     tap, rounded = 1 + 2**-23, 3 + 2**-21
     x = torch.tensor([1, 3], dtype=torch.bfloat16, device="cuda")
     weight = torch.tensor([0, 0, -rounded, tap], device="cuda").repeat(384, 1, 1)
-    qkv, _ = _convolve(
-        x.view(1, 2, 1).repeat(1, 1, 384),
-        weight.requires_grad_(trainable),
-        (128, 128, 128),
-        HaloExchange(None, 3),
-        None,
-        *document_offsets((2,), x.device),
-        silu=False,
-        gdp_heads=0,
-    )
-    last = torch.cat(qkv, -1)[0, -1]
+    rows = x.view(1, 2, 1).repeat(1, 1, 384)
+    last = _qkv(rows, weight.requires_grad_(trainable), (128, 128, 128), silu=False)[
+        0, -1
+    ]
     assert last.unique().tolist() == [-(2**-23)]
 
 
