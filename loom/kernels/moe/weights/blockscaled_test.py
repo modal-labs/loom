@@ -108,10 +108,14 @@ def _ep_worker(rank: int, store: str) -> None:
         scores = torch.rand(ids.shape, requires_grad=True)
     local = build_moe_plan(device, activation=bank.activation)
     workspace = MoEWorkspace(
-        tokens_per_rank=149, topk=2, hidden=320, experts_per_rank=4, compute=DType.MXFP4
+        tokens_per_rank=149, topk=2, hidden=320, experts_per_rank=4
     )
     peer = build_moe_plan(
-        device, group=group, activation=bank.activation, peer=workspace
+        device,
+        group=group,
+        compute=DType.MXFP4,
+        activation=bank.activation,
+        peer=workspace,
     )
     try:
         args = (x, ids, scores, *bank.operands())

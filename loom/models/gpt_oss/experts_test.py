@@ -193,7 +193,7 @@ def test_lazy_peer_workspace_preserves_activation_replay_on_growth() -> None:
     for call in build_plan.call_args_list:
         assert call.kwargs["group"] is group
         assert call.kwargs["backend"] == "auto"
-        assert call.kwargs["peer"].compute == DType.BF16
+        assert call.kwargs["compute"] == DType.BF16
     first.close.assert_called_once()
     assert all(layer.mlp.experts.moe_plan is second for layer in model.backbone.layers)
     model.close_expert_parallel()

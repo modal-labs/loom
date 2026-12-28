@@ -37,10 +37,11 @@ def test_gpt_oss_disables_autocast_for_experts() -> None:
 
 
 @pytest.mark.parametrize("bias", [False, True])
-def test_peer_replay_follows_fp4_training_policy(bias: bool) -> None:
+@pytest.mark.parametrize("fmt", [DType.MXFP4, DType.NVFP4])
+def test_peer_replay_follows_fp4_training_policy(bias: bool, fmt: DType) -> None:
     pytest.importorskip("triton")
     model = Mistral5(small_mistral5_config("*E"))
-    bank = ExpertBank(64, 64, 4, bias=bias, weight_format=DType.MXFP4)
+    bank = ExpertBank(64, 64, 4, bias=bias, weight_format=fmt, device="meta")
     model.set_submodule("layers.0.mlp.experts", bank)
     model.expert_parallel = ExpertParallel(torch.distributed.ProcessGroup(0, 2), None)
     peer = MoEWorkspace(
@@ -49,7 +50,6 @@ def test_peer_replay_follows_fp4_training_policy(bias: bool) -> None:
         hidden=64,
         experts_per_rank=2,
         lora_rank=8,
-        compute=DType.MXFP4,
     )
 
     def check_replay(workspace: MoEWorkspace, expected: bool) -> None:
@@ -67,8 +67,7 @@ def test_peer_replay_follows_fp4_training_policy(bias: bool) -> None:
         activation_checkpointing=model.checkpointing,
     )
     model.configure_training(config)
-    check_replay(peer, False)
+    check_replay(peer, fmt != DType.MXFP4)
     check_replay(replace(peer, lora_rank=0), True)
-    check_replay(replace(peer, compute=DType.NVFP4), True)
     model.configure_training(replace(config, activation_checkpointing=None))
     check_replay(peer, True)

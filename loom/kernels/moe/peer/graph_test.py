@@ -22,7 +22,7 @@ def _worker(rank: int, store: str) -> None:
     group = dist.group.WORLD
     assert group is not None
     # Reuse the CUDA contexts and compiled kernels across graph captures.
-    for provider in ("bf16", "mxfp8"):
+    for compute in (DType.BF16, DType.MXFP8):
         e, h, i, t, k = 4, 256, 128, 257, 4
         torch.manual_seed(654 + rank)
 
@@ -38,22 +38,19 @@ def _worker(rank: int, store: str) -> None:
             dy = torch.randn_like(x)
             ids = torch.rand(t, 2 * e, device=dev).topk(k).indices.int()
             scores = torch.rand(t, k, device=dev, requires_grad=True)
-            grad_keys = None
-            if provider == "mxfp8":
+            if compute == DType.MXFP8:
                 w, d = (v.detach().float().requires_grad_() for v in (w, d))
-                grad_keys = (None, None)
             leaves = x, scores, w, d
             plan = build_moe_plan(
                 dev,
                 group=group,
+                compute=compute,
                 save_preactivation=None,
                 peer=MoEWorkspace(
                     tokens_per_rank=t,
                     topk=k,
                     hidden=h,
                     experts_per_rank=e,
-                    compute=DType.MXFP8 if provider == "mxfp8" else None,
-                    mxfp8_training=provider == "mxfp8",
                 ),
             )
             assert plan._peer is not None
@@ -61,14 +58,14 @@ def _worker(rank: int, store: str) -> None:
             reference = build_moe_plan(dev, backend="torch", save_preactivation=None)
 
             def forward(routes: torch.Tensor, peer: bool) -> torch.Tensor:
-                if not peer and provider != "mxfp8":
+                if not peer and compute == DType.BF16:
                     return reference_moe(
                         reference, x, routes, scores, w, d, group=group
                     )
                 assert plan._peer is not None
                 # Compare trainable MXFP8 to a single wave in the same order.
                 plan._peer.gate_chunk_rows = 237 if peer else None
-                return run_moe(plan, x, routes, scores, w, d, mxfp8_grad_keys=grad_keys)
+                return run_moe(plan, x, routes, scores, w, d)
 
             def run(peer: bool) -> tuple[torch.Tensor, ...]:
                 y = forward(ids, peer)
@@ -81,7 +78,7 @@ def _worker(rank: int, store: str) -> None:
                     error = (a.float() - b.float()).norm() / b.float().norm().clamp_min(
                         1.0e-12
                     )
-                    assert error < 0.02, (provider, error.item())
+                    assert error < 0.02, (compute, error.item())
 
             def check_bytes(
                 values: Sequence[torch.Tensor], ref: Sequence[torch.Tensor]

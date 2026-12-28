@@ -1,8 +1,13 @@
-"""Activation families supported by Loom's MoE operators."""
+"""Shared types for Loom's MoE operators."""
 
 from __future__ import annotations
 
 from enum import StrEnum
+
+from ..kernels.rounding import RoundingKey
+
+# Stochastic rounding sites for gate/up and down, respectively.
+type MoEGradKeys = tuple[RoundingKey | None, RoundingKey | None]
 
 
 class MoEActivation(StrEnum):

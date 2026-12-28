@@ -14,8 +14,9 @@ from loom.layers.moe import MoEPlan, run_moe
 from .routing.rows import CombineRows, DispatchRows, ExpertOutputNorm
 
 if TYPE_CHECKING:
+    from loom.layers.moe_config import MoEGradKeys
+
     from .cute_mlp import ExpertWeight
-    from .weights.mxfp8_training import MXFP8GradKeys
 
 
 def reference_moe(
@@ -32,7 +33,7 @@ def reference_moe(
     output_norm: ExpertOutputNorm | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
-    mxfp8_grad_keys: MXFP8GradKeys | None = None,
+    grad_keys: MoEGradKeys = (None, None),
 ) -> Tensor:
     """Send each route to its owner, run a local MoE, then combine at the source."""
     assert plan.group is None
@@ -79,7 +80,7 @@ def reference_moe(
             output_norm=output_norm,
             lora=lora,
             adapter_slots=slots,
-            mxfp8_grad_keys=mxfp8_grad_keys,
+            grad_keys=grad_keys,
         )
     else:
         # No GEMM on an idle owner, but keep its zero gradients and dispatch edge.

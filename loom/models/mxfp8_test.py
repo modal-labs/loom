@@ -45,7 +45,7 @@ def test_training_precision_selects_storage(
     assert dict(model.named_parameters()) == original
     assert dict(model.named_modules()) == modules
     assert all(
-        bank.mxfp8_training and bank.grad_key is not None
+        bank.forward_dtype == DType.MXFP8 and bank.grad_key is not None
         for bank in model.expert_banks()
     )
     prefix = "model.language_model.layers.0."
@@ -53,7 +53,12 @@ def test_training_precision_selects_storage(
     assert (
         isinstance(proj, Linear) and proj.mxfp8_training and proj.grad_key is not None
     )
+    model.configure_training(TrainingConfig(training_precision=DType.MXFP8))
+    bank = model.expert_banks()[0]
+    assert bank.moe_plan is not None and bank.moe_plan.compute == DType.MXFP8
+    assert bank.grad_key is not None
     configure_mxfp8_training(model, enabled=False)
+    assert bank.moe_plan is None
     assert all(
         p.forward != DType.MXFP8 for p in configure_parameter_numerics(model).values()
     )
@@ -177,7 +182,8 @@ class _Projections(torch.nn.Module):
         self.proj = Linear(width, hidden, device=device, dtype=torch.bfloat16)
         self.experts = ExpertBank(hidden, width, 2, device=device, dtype=torch.bfloat16)
         self.mxfp8_training = True
-        self.proj.mxfp8_training = self.experts.mxfp8_training = True
+        self.proj.mxfp8_training = True
+        self.experts.forward_dtype = DType.MXFP8
         self.requires_grad_(True)
         for p in self.parameters():
             torch.nn.init.normal_(p, std=0.05)

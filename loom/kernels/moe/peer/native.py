@@ -10,20 +10,18 @@ import torch.distributed as dist
 from torch import Tensor
 
 from loom.layers.moe import _project_source
-from loom.layers.moe_config import MoEActivation
+from loom.layers.moe_config import MoEActivation, MoEGradKeys
 from loom.numerics import DType
 
 from ..cute_mlp import routed_mlp
 from ..lora import pad_shared, validate_factors
 from ..routing.rows import ExpertOutputNorm, ExpertRoutes
-from ..weights.blockscaled import NativePeerWeight
 from .nvlink import PeerPlan, peer_routes, prepare_peer_plan
 from .pipeline import DEFAULT_GATE_CHUNK_ROWS
 from .placement import Placement
 
 if TYPE_CHECKING:
     from ..cute_mlp import ExpertWeight
-    from ..weights.mxfp8_training import MXFP8GradKeys
     from .replicas import ExpertReload, Replicas
 
 
@@ -36,7 +34,6 @@ class NativePeerPlan:
     experts_per_rank: int
     rank: int
     projection_stream: torch.cuda.Stream
-    compute: DType | None = None
     gate_chunk_rows: int | None = DEFAULT_GATE_CHUNK_ROWS
     save_preactivation: DType | None = None
     replay_down: bool = True
@@ -93,7 +90,6 @@ def prepare_native_peer_moe(
     hidden: int,
     experts_per_rank: int,
     rank: int,
-    compute: DType | None = None,
 ) -> NativePeerPlan:
     """Allocate scratch for one NVLink fabric and a bounded incoming row count.
 
@@ -126,7 +122,6 @@ def prepare_native_peer_moe(
         experts_per_rank,
         rank,
         torch.cuda.Stream(device),
-        compute=compute,
         # Avoid another NVLink exchange for small batches. At 512 MiB per
         # buffer, two saved route tensors already cost 40 GiB over 40 layers.
         # All ranks must decide from the same workspace capacity.
@@ -163,7 +158,8 @@ def peer_moe(
     lora: tuple[Tensor, ...] | None = None,
     plan: NativePeerPlan,
     placement: Placement,
-    mxfp8_grad_keys: MXFP8GradKeys | None = None,
+    compute: DType | None,
+    grad_keys: MoEGradKeys = (None, None),
     adapter_slots: Tensor | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
@@ -186,28 +182,18 @@ def peer_moe(
     route = plan.route
     route.gate_chunk_rows = plan.gate_chunk_rows
     route.gather_stream = plan.projection_stream
-    if mxfp8_grad_keys is not None:
+    if plan.replicas is not None:
         if (
             max(placement.rows, x.size(0)) > route.max_rows
             or x.size(1) > route.max_width
         ):
             raise ValueError("invalid local geometry for peer routing")
-    else:
-        arithmetic = (
-            gate_up.weight_format
-            if isinstance(gate_up, NativePeerWeight)
-            else DType.BF16
-        )
-        if plan.compute is not None and arithmetic != plan.compute:
-            raise ValueError(
-                f"peer plan expects {plan.compute} arithmetic, received {arithmetic} operands"
-            )
-        if (
-            gate_up.shape[0] != 2 * plan.experts_per_rank
-            or down.shape[-1] % 32
-            or gate_up.device != route.route_buffer.device
-        ):
-            raise ValueError("expert banks must match the prepared EP geometry")
+    elif (
+        gate_up.shape[0] != 2 * plan.experts_per_rank
+        or down.shape[-1] % 32
+        or gate_up.device != route.route_buffer.device
+    ):
+        raise ValueError("expert banks must match the prepared EP geometry")
 
     low = adapter_ends = None
     if lora is None and adapter_slots is not None:
@@ -240,7 +226,8 @@ def peer_moe(
         gate_up,
         down,
         routes=ExpertRoutes(source, dest, scores.contiguous(), plan),
-        mxfp8_grad_keys=mxfp8_grad_keys,
+        compute=compute,
+        grad_keys=grad_keys,
         lora=lora,
         shared_reduced=low,
         adapter_ends=adapter_ends,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from torch import Tensor, nn
@@ -84,9 +83,6 @@ class Inkling2(RoutedModel):
         )
 
     def _prepare_experts(self, peer: MoEWorkspace | None = None) -> None:
-        # The same workspace serves both NVFP4 and MXFP8 layers.
-        if peer is not None:
-            peer = replace(peer, compute=None)
         for bank in self.expert_banks():
             bank.operands()
         super()._prepare_experts(peer)

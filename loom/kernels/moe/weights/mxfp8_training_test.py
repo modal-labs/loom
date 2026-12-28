@@ -259,6 +259,7 @@ def test_frozen_projection_saves_only_weight_and_offsets() -> None:
 def test_public_routed_layer_weight_grads() -> None:
     pytest.importorskip("quack")
     from loom.layers import build_moe_plan, run_moe
+    from loom.numerics import DType
 
     torch.manual_seed(29)
     e, n, k, r = 3, 128, 96, 8
@@ -273,12 +274,10 @@ def test_public_routed_layer_weight_grads() -> None:
     x = rand(71, k, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 2], [2, 0]], device=x.device).repeat(36, 1)[:71]
     scores = rand(71, 2)
-    plan = build_moe_plan(x.device, backend="cute")
+    plan = build_moe_plan(x.device, backend="cute", compute=DType.MXFP8)
     with pytest.raises(ValueError, match="expert LoRA requires frozen"):
-        run_moe(
-            plan, x, ids, scores, gate, down, lora=lora, mxfp8_grad_keys=(None, None)
-        )
-    y = run_moe(plan, x, ids, scores, gate, down, mxfp8_grad_keys=(None, None))
+        run_moe(plan, x, ids, scores, gate, down, lora=lora)
+    y = run_moe(plan, x, ids, scores, gate, down)
     grads = torch.autograd.grad(y, (x, scores, gate, down), torch.randn_like(y))
     for g in grads:
         assert g.isfinite().all() and g.count_nonzero() > 0
@@ -378,10 +377,10 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         hidden=h,
         topk=k,
         experts_per_rank=e,
-        compute=DType.MXFP8,
-        mxfp8_training=True,
     )
-    plan = build_moe_plan(dev, group=group, peer=peer, save_preactivation=DType.MXFP8)
+    plan = build_moe_plan(
+        dev, group=group, peer=peer, compute=DType.MXFP8, save_preactivation=DType.MXFP8
+    )
     assert plan._peer is not None and plan._peer.checkpoint_routes
 
     def sample(*shape: int) -> Tensor:
@@ -406,7 +405,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
     def step(choices: Tensor, depth: int = 1) -> tuple[Tensor, ...]:
         out = x
         for _ in range(depth):
-            out = run_moe(plan, out, choices, scores, w1, w2, mxfp8_grad_keys=grad_keys)
+            out = run_moe(plan, out, choices, scores, w1, w2, grad_keys=grad_keys)
         return out.detach(), *torch.autograd.grad(out, (x, scores, w1, w2), dy)
 
     def check_same(first: tuple[Tensor, ...], second: tuple[Tensor, ...]) -> None:

@@ -147,6 +147,14 @@ class RoundingKey:
         child._ids = _stream_ids(child._name, self._rank)
         return child
 
+    def same_site(self, other: RoundingKey | None) -> bool:
+        """A captured kernel must reuse both the seed address and stream IDs."""
+        return (
+            other is not None
+            and self._input is other._input
+            and self._ids == other._ids
+        )
+
     def draws(self, stream: RoundingStream) -> RoundingDraws:
         return RoundingDraws(self._input.value, self._ids[stream])
 

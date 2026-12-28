@@ -57,6 +57,7 @@ def _check_peer(
     prepared = build_moe_plan(
         dev,
         group=group,
+        compute=DType(biased) if biased else None,
         activation=activation,
         save_preactivation=DType.MXFP8 if biased else None,
         peer=MoEWorkspace(
@@ -66,8 +67,6 @@ def _check_peer(
             experts_per_rank=e,
             # The active mixed adapters can be narrower than the reserved workspace.
             lora_rank=32 if mixed else r,
-            compute=DType(biased) if biased else None,
-            mxfp8_training=False if biased else None,
         ),
     )
     plan = prepared._peer

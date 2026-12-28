@@ -28,6 +28,23 @@ from loom.training_state import TrainingState
 from loom_miles.forward import miles_logits, miles_microbatch
 
 
+def test_graph_matches_rounding_sites() -> None:
+    from loom.kernels.rounding import RoundingKey
+    from loom.layers.moe_graph_weights import ExpertWeights
+
+    w = torch.empty(1)
+    key = RoundingKey(17)
+
+    def weights(site: RoundingKey | None) -> ExpertWeights:
+        return ExpertWeights(w, w, None, None, grad_keys=(site, None))
+
+    captured = weights(key.site("gate"))
+    assert captured.matches(weights(key.site("gate")))
+    assert not captured.matches(weights(key.site("down")))
+    assert not captured.matches(weights(RoundingKey(17).site("gate")))
+    assert not captured.matches(weights(None), staged=True)
+
+
 @pytest.mark.gpu(sm_min=90)
 def test_graph_replay_across_direct_and_trainer_calls() -> None:
     pytest.importorskip("quack")

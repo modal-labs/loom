@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from ..kernels.moe.cute_mlp import ExpertWeight
     from ..kernels.moe.routing.rows import ExpertOutputNorm
-    from ..kernels.moe.weights.mxfp8_training import MXFP8GradKeys
+    from .moe_config import MoEGradKeys
 
 
 def _same_operand(a: ExpertWeight, b: ExpertWeight) -> bool:
@@ -57,7 +57,7 @@ class ExpertWeights:
     gate_up_bias: Tensor | None
     down_bias: Tensor | None
     output_norm: ExpertOutputNorm | None = None
-    mxfp8_grad_keys: MXFP8GradKeys | None = None
+    grad_keys: MoEGradKeys = (None, None)
 
     @property
     def norm_eps(self) -> float | None:
@@ -86,7 +86,7 @@ class ExpertWeights:
             leaf(self.gate_up_bias) if self.gate_up_bias is not None else None,
             leaf(self.down_bias) if self.down_bias is not None else None,
             norm._replace(weight=leaf(norm.weight)) if norm is not None else None,
-            self.mxfp8_grad_keys,
+            self.grad_keys,
         )
 
     def for_capture(self) -> ExpertWeights:
@@ -97,9 +97,9 @@ class ExpertWeights:
         )
 
     def matches(self, other: ExpertWeights, *, staged: bool = False) -> bool:
-        # Dense shards can run either BF16 or MXFP8 on the same storage.
-        if (self.mxfp8_grad_keys is None) != (other.mxfp8_grad_keys is None):
-            return False
+        for a, b in zip(self.grad_keys, other.grad_keys, strict=True):
+            if a is not b and (a is None or not a.same_site(b)):
+                return False
         if self.norm_eps != other.norm_eps:
             return False
         # Staged graphs copy weights into the captured addresses on every call.
@@ -206,7 +206,7 @@ class ExpertStaging:
             self.weights,
             gate_up=bind(self.weights.gate_up, weights.gate_up),
             down=bind(self.weights.down, weights.down),
-            mxfp8_grad_keys=weights.mxfp8_grad_keys,
+            grad_keys=weights.grad_keys,
         )
 
     @torch.no_grad()
