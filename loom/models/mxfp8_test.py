@@ -182,6 +182,9 @@ def _worker(rank: int, store: str) -> None:
             )
             assert isinstance(opt, AdamW)
             assert all(isinstance(local(p), MXFP8Parameter) for p in model.parameters())
+            opt.initialize_device_state()
+            for p, state in opt.state.items():
+                assert state["master"] is opt.preserved_masters[p]
             x = torch.randn(
                 147, width, device=device, dtype=torch.bfloat16, requires_grad=True
             )

@@ -126,12 +126,17 @@ def test_bf16_moments_replay(device: str, offload: float) -> None:
     )
     assert isinstance(opt, AdamW)
     rng = torch.get_rng_state()
+    opt.initialize_device_state()
+    assert set(opt.state) == set(model) - opt.offloaded
+    assert all(state["step"].item() == 0 for state in opt.state.values())
     grad = torch.linspace(-1, 1, x.numel(), device=device)
     for p in model:
         p.grad = grad.clone()
     opt.gradient_multiplier = torch.tensor(0.125, device=device)
     opt.step()
     before = deepcopy(opt.state_dict())
+    opt.initialize_device_state()
+    torch.testing.assert_close(opt.state_dict(), before, rtol=0, atol=0)
     for i, p in enumerate(model):
         state = opt.state[p]
         assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.bfloat16

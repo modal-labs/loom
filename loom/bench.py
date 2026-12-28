@@ -43,6 +43,7 @@ from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
 from .models.qwen3_5.checkpoint import HybridPreset
 from .numerics import DType
+from .optimizer import AdamW
 from .parallelism import ContextLayout, expert_shards
 from .token_file import (
     RaggedRows,
@@ -648,7 +649,9 @@ def _benchmark(
         ]
 
     host = host_fingerprint()
-    # Benchmark warmup advances the optimizer so timed steps use steady-state buffers.
+    # Warm up forward and backward with the optimizer's persistent memory resident.
+    if isinstance(optimizer, AdamW) and optimizer.shards is not None:
+        optimizer.initialize_device_state()
     for step in range(args.warmup):
         sft_step(trainer, step_batches(step))
     if world_size > 1:
