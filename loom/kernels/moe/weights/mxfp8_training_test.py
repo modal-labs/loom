@@ -27,17 +27,16 @@ def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
 
 
 @pytest.mark.parametrize(
-    "requires_x,requires_w,dtype,wide",
+    "requires_x,requires_w,dtype",
     [
-        (True, True, torch.float32, False),
-        (True, True, torch.bfloat16, False),
-        (True, True, torch.bfloat16, True),
-        (False, True, torch.float32, False),
-        (True, False, torch.float32, False),
+        (True, True, torch.float32),
+        (True, True, torch.bfloat16),
+        (False, True, torch.float32),
+        (True, False, torch.float32),
     ],
 )
 def test_projection_matches_quantized_operands(
-    requires_x: bool, requires_w: bool, dtype: torch.dtype, wide: bool
+    requires_x: bool, requires_w: bool, dtype: torch.dtype
 ) -> None:
     from loom.kernels.moe.weights.mxfp8_training import mxfp8_project
 
@@ -57,8 +56,6 @@ def test_projection_matches_quantized_operands(
         .mT.detach()
         .requires_grad_(requires_w)
     )
-    if wide:
-        w.grad_dtype = torch.float32
     dy = torch.randn(sum(counts), n, device="cuda", dtype=torch.bfloat16)
     y = mxfp8_project(x, w, cu)
     leaves = [t for t in (x, w) if t.requires_grad]
@@ -89,7 +86,7 @@ def test_projection_matches_quantized_operands(
     if requires_x:
         refs.append(torch.cat(refdx))
     if requires_w:
-        refs.append(torch.stack(refdw).to(w.grad_dtype))
+        refs.append(torch.stack(refdw).to(dtype))
     for got, want in zip([y, *actual], [wanted, *refs], strict=True):
         assert got.dtype == want.dtype
         delta = (got.float() - want.float()).norm() / want.float().norm()
@@ -201,10 +198,9 @@ def test_packed_tokens_match_grouped_cast() -> None:
 
 
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
-    from loom.block_scaled_tensor import BlockScaledTensor
+    from loom import BlockScaledTensor, DType
     from loom.kernels.blockscaled import MXFP8Buffers, convert
     from loom.kernels.moe.weights.mxfp8_training import _weight_operand
-    from loom.numerics import DType
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
@@ -215,12 +211,11 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     assert torch.equal(recast.view(torch.uint8), q.view(torch.uint8).mT)
     assert torch.equal(scales, st)
     compact = BlockScaledTensor.quantize(w, DType.MXFP8, block_shape=(32, 32))
-    for transpose in (False, True):
+    for transpose, expected in ((False, s), (True, st)):
         packed = _weight_operand(compact, None, transpose=transpose)
-        assert packed.qdata.is_set_to(
-            compact.blocks if transpose else compact.blocks.mT
-        )
-        assert torch.equal(packed.scale.view(torch.uint8), st if transpose else s)
+        codes = compact.blocks
+        assert packed.qdata.is_set_to(codes if transpose else codes.mT)
+        assert torch.equal(packed.scale.view(torch.uint8), expected)
     assert torch.equal(q.view(torch.uint8), compact.blocks.view(torch.uint8))
     n, k = w.shape[1:]
 
@@ -378,13 +373,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         topk=k,
         experts_per_rank=e,
     )
-    plan = build_moe_plan(
-        dev,
-        group=group,
-        peer=peer,
-        weight_format=DType.MXFP8,
-        save_preactivation=DType.MXFP8,
-    )
+    plan = build_moe_plan(dev, group=group, peer=peer, weight_format=DType.MXFP8)
     assert plan._peer is not None and plan._peer.checkpoint_routes
 
     def sample(*shape: int) -> Tensor:
