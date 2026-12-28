@@ -38,7 +38,7 @@ def rounded(x: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
 def test_projection_matches_quantized_operands(
     requires_x: bool, requires_w: bool, dtype: torch.dtype
 ) -> None:
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+    from loom.kernels.moe.weights.mxfp8_training import mxfp8_project
 
     pytest.importorskip("quack")
     torch.manual_seed(18)
@@ -57,8 +57,7 @@ def test_projection_matches_quantized_operands(
         .requires_grad_(requires_w)
     )
     dy = torch.randn(sum(counts), n, device="cuda", dtype=torch.bfloat16)
-    bank = MXFP8TrainingWeight(w)
-    y = bank.project(x, cu)
+    y = mxfp8_project(x, w, cu)
     leaves = [t for t in (x, w) if t.requires_grad]
     actual = torch.autograd.grad(y, leaves, dy)
 
@@ -66,7 +65,7 @@ def test_projection_matches_quantized_operands(
     from loom.kernels.moe.peer.pipeline import stage_waves
 
     waves = stage_waves(cu, len(x), 73, torch.cuda.Stream(), lambda *_: None)
-    split = bank.project(x, cu, waves=waves)
+    split = mxfp8_project(x, w, cu, waves=waves)
     assert torch.equal(split, y)
     for grad, ref in zip(torch.autograd.grad(split, leaves, dy), actual, strict=True):
         assert torch.equal(grad, ref)
@@ -99,7 +98,7 @@ def test_projection_matches_quantized_operands(
 
 
 def test_stochastic_gradient_casts_replay_independently() -> None:
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+    from loom.kernels.moe.weights.mxfp8_training import mxfp8_project
     from loom.kernels.rounding import RoundingKey
 
     # Identity weights and inputs expose the two dY casts directly in dX and dW.
@@ -110,7 +109,7 @@ def test_stochastic_gradient_casts_replay_independently() -> None:
     dy = torch.full_like(x, 456.0)
 
     def gradients(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-        y = MXFP8TrainingWeight(w, grad_key=RoundingKey(seed, x.device)).project(x, cu)
+        y = mxfp8_project(x, w, cu, grad_key=RoundingKey(seed, x.device))
         dx, dw = torch.autograd.grad(y, (x, w), dy)
         assert dw[0].count_nonzero() == 0
         return dx, dw[1].T
@@ -138,12 +137,12 @@ def test_bucket_padding_preserves_live_casts(monkeypatch: pytest.MonkeyPatch) ->
     dy = torch.randn(capacity, 96, device=x.device, dtype=x.dtype)
     dy[n:] = 0
     w = torch.randn(3, 96, 128, device=x.device, requires_grad=True)
-    bank = mxfp8_training.MXFP8TrainingWeight(w, grad_key=RoundingKey(123, x.device))
+    key = RoundingKey(123, x.device)
 
     def project(rows: int) -> tuple[torch.Tensor, ...]:
         cu = torch.tensor([0, 33, 33, rows], device=x.device, dtype=torch.int32)
         inputs = x[:rows]
-        y = bank.project(inputs, cu)
+        y = mxfp8_training.mxfp8_project(inputs, w, cu, grad_key=key)
         dx, dw = torch.autograd.grad(y, (inputs, w), dy[:rows])
         return y[:n], dx[:n], dw
 
@@ -155,25 +154,24 @@ def test_bucket_padding_preserves_live_casts(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_empty_master_gradient_and_updates(dtype: torch.dtype) -> None:
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+def test_empty_weight_gradient_and_updates(dtype: torch.dtype) -> None:
+    from loom.kernels.moe.weights.mxfp8_training import mxfp8_project
 
     pytest.importorskip("quack")
     w = torch.ones(2, 64, 64, device="cuda", dtype=dtype, requires_grad=True)
-    bank = MXFP8TrainingWeight(w)
     x = torch.empty(0, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     cu = torch.zeros(3, device=x.device, dtype=torch.int32)
-    y = bank.project(x, cu)
+    y = mxfp8_project(x, w, cu)
     gx, gw = torch.autograd.grad(y.sum(), (x, w))
     assert gx.shape == x.shape and gw.shape == w.shape and gw.dtype == w.dtype
     assert gw.count_nonzero() == 0
-    # Reuse the descriptor over an optimizer mutation of its master.
+    # The projection must read the updated weight on the next call.
     x = torch.ones(12, 64, device=w.device, dtype=torch.bfloat16)
     cu = torch.tensor([0, 0, 12], device=w.device, dtype=torch.int32)
-    y = bank.project(x, cu)
+    y = mxfp8_project(x, w, cu)
     with torch.no_grad():
         w.mul_(2)
-    torch.testing.assert_close(bank.project(x, cu), 2 * y, rtol=0, atol=0)
+    torch.testing.assert_close(mxfp8_project(x, w, cu), 2 * y, rtol=0, atol=0)
 
 
 # Undo the 128x4 scale-atom swizzle, checking each expanded row.
@@ -202,6 +200,7 @@ def test_packed_tokens_match_grouped_cast() -> None:
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     from loom import BlockScaledTensor, DType
     from loom.kernels.blockscaled import MXFP8Buffers, convert
+    from loom.kernels.moe.weights.mxfp8_training import _weight_operand
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
@@ -212,6 +211,11 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     assert torch.equal(recast.view(torch.uint8), q.view(torch.uint8).mT)
     assert torch.equal(scales, st)
     compact = BlockScaledTensor.quantize(w, DType.MXFP8, block_shape=(32, 32))
+    for transpose, expected in ((False, s), (True, st)):
+        packed = _weight_operand(compact, None, transpose=transpose)
+        codes = compact.blocks
+        assert packed.qdata.is_set_to(codes if transpose else codes.mT)
+        assert torch.equal(packed.scale.view(torch.uint8), expected)
     assert torch.equal(q.view(torch.uint8), compact.blocks.view(torch.uint8))
     n, k = w.shape[1:]
 
@@ -227,8 +231,8 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
         assert torch.equal(t, f[::32].T.repeat_interleave(32, dim=0))
 
 
-def test_frozen_projection_saves_only_master_and_offsets() -> None:
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+def test_frozen_projection_saves_only_weight_and_offsets() -> None:
+    from loom.kernels.moe.weights.mxfp8_training import mxfp8_project
 
     pytest.importorskip("quack")
     x = torch.randn(17, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -241,17 +245,16 @@ def test_frozen_projection_saves_only_master_and_offsets() -> None:
         return tensor
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
-        MXFP8TrainingWeight(w).project(x, cu).sum().backward()
+        mxfp8_project(x, w, cu).sum().backward()
     assert x.grad is not None and w.grad is None
     assert len(saved) == 2
     assert saved[0].is_set_to(cu) and saved[1].is_set_to(w)
 
 
-def test_public_routed_layer_master_grads() -> None:
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-
+def test_public_routed_layer_weight_grads() -> None:
     pytest.importorskip("quack")
     from loom.layers import build_moe_plan, run_moe
+    from loom.numerics import DType
 
     torch.manual_seed(29)
     e, n, k, r = 3, 128, 96, 8
@@ -259,23 +262,18 @@ def test_public_routed_layer_master_grads() -> None:
     def rand(*shape: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         return (torch.randn(*shape, device="cuda", dtype=dtype) * 0.1).requires_grad_()
 
-    gate, down = (
-        MXFP8TrainingWeight(rand(e, 2 * n, k)),
-        MXFP8TrainingWeight(rand(e, k, n)),
-    )
+    gate, down = rand(e, 2 * n, k), rand(e, k, n)
     lora = tuple(
         rand(*s) for s in [(r, k), (e, n, r), (r, k), (e, n, r), (e, r, n), (k, r)]
     )
     x = rand(71, k, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 2], [2, 0]], device=x.device).repeat(36, 1)[:71]
     scores = rand(71, 2)
-    plan = build_moe_plan(x.device, backend="cute")
+    plan = build_moe_plan(x.device, backend="cute", forward_dtype=DType.MXFP8)
     with pytest.raises(ValueError, match="expert LoRA requires frozen"):
         run_moe(plan, x, ids, scores, gate, down, lora=lora)
     y = run_moe(plan, x, ids, scores, gate, down)
-    grads = torch.autograd.grad(
-        y, (x, scores, gate.master, down.master), torch.randn_like(y)
-    )
+    grads = torch.autograd.grad(y, (x, scores, gate, down), torch.randn_like(y))
     for g in grads:
         assert g.isfinite().all() and g.count_nonzero() > 0
     assert all(g.dtype == torch.float32 for g in grads[1:])
@@ -284,8 +282,8 @@ def test_public_routed_layer_master_grads() -> None:
 
 def _peer_worker(rank: int, store: str) -> None:
     from ...rounding import RoundingKey
-    from ..peer.replicas import ReplicaPool, replicate_experts
-    from .mxfp8_training import MXFP8TrainingWeight
+    from ..peer.replicas import ReplicaPool, Replicas
+    from .mxfp8_training import mxfp8_project
 
     torch.cuda.set_device(rank)
     dev = torch.device("cuda", rank)
@@ -299,7 +297,7 @@ def _peer_worker(rank: int, store: str) -> None:
     e, n, k, m = 2, 160, 96, 65
 
     def pack(t: torch.Tensor) -> torch.Tensor:
-        # No doubled master, quantized transpose or scale grid on the tape.
+        # No doubled weight, quantized transpose or scale grid on the tape.
         assert t.ndim < 3 or t.size(0) != 2 * e, t.shape
         return t.detach()
 
@@ -315,18 +313,15 @@ def _peer_worker(rank: int, store: str) -> None:
             w = torch.randn(e, k, n, device=dev, dtype=dtype).mT.requires_grad_()
             x = torch.randn(m, k, device=dev, dtype=torch.bfloat16, requires_grad=True)
             key = RoundingKey(42 + owner, dev)
-            bank = MXFP8TrainingWeight(w, grad_key=key)
             with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
-                gate, *_ = replicate_experts(ids, pool, bank, bank, None, None, None)
-                assert isinstance(gate, MXFP8TrainingWeight)
-                y = gate.project(x, cu)
+                y = mxfp8_project(x, w, cu, grad_key=key, replicas=Replicas(ids, pool))
             # An ordinary local projection of the hot expert on each rank.
             hot = w[owner].detach().contiguous()
             dist.broadcast(hot, owner)
             ref_w = w.new_zeros(2 * e, n, k)
             ref_w[slot].copy_(hot)
             ref_w.requires_grad_()
-            ref = MXFP8TrainingWeight(ref_w, grad_key=key).project(x, cu)
+            ref = mxfp8_project(x, ref_w, cu, grad_key=key)
             pending.append((x, w, y, ref, ref_w, owner, slot))
 
         # Backpropagate in forward order. The second forward and the first
@@ -355,9 +350,9 @@ def test_peer_reloads_mxfp8_weights_for_backward(peer_store: str) -> None:
 def _checkpoint_worker(rank: int, store: str) -> None:
     from torch import Tensor
 
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+    from loom.block_scaled_tensor import BlockScaledTensor
     from loom.kernels.rounding import RoundingKey
-    from loom.layers import MoEWorkspace, build_moe_plan, run_moe
+    from loom.layers import MoEGradKeys, MoEWorkspace, build_moe_plan, run_moe
     from loom.layers.adapter_routing import ExpertBatch, use_expert_batch
     from loom.numerics import DType
 
@@ -377,10 +372,8 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         hidden=h,
         topk=k,
         experts_per_rank=e,
-        compute=DType.MXFP8,
-        mxfp8_training=True,
     )
-    plan = build_moe_plan(dev, group=group, peer=peer, save_preactivation=DType.MXFP8)
+    plan = build_moe_plan(dev, group=group, peer=peer, forward_dtype=DType.MXFP8)
     assert plan._peer is not None and plan._peer.checkpoint_routes
 
     def sample(*shape: int) -> Tensor:
@@ -391,10 +384,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         )
 
     w1, w2 = sample(e, 2 * i, h), sample(e, h, i)
-    banks = (
-        MXFP8TrainingWeight(w1, grad_key=key.site("gate")),
-        MXFP8TrainingWeight(w2, grad_key=key.site("down")),
-    )
+    w1.grad_dtype = w2.grad_dtype = torch.float32
     x = sample(t, h)
     dy = torch.randn_like(x)
     logits = torch.randn(t, 2 * e, device=dev)
@@ -403,10 +393,12 @@ def _checkpoint_worker(rank: int, store: str) -> None:
     changed[: t // 2] = torch.arange(k, device=dev)
     scores = torch.rand(t, k, device=dev, requires_grad=True)
 
+    grad_keys = MoEGradKeys(gate_up=key.site("gate"), down=key.site("down"))
+
     def step(choices: Tensor, depth: int = 1) -> tuple[Tensor, ...]:
         out = x
         for _ in range(depth):
-            out = run_moe(plan, out, choices, scores, *banks)
+            out = run_moe(plan, out, choices, scores, w1, w2, grad_keys=grad_keys)
         return out.detach(), *torch.autograd.grad(out, (x, scores, w1, w2), dy)
 
     def check_same(first: tuple[Tensor, ...], second: tuple[Tensor, ...]) -> None:
@@ -428,6 +420,15 @@ def _checkpoint_worker(rank: int, store: str) -> None:
             assert bound * k > plan._peer.gate_chunk_rows
             chain = step(changed, 3)
             plan._peer.gate_chunk_rows = None
+            check_same(chain, step(changed, 3))
+
+            # Read the same codes in both GEMM orientations, including guest experts.
+            w1, w2 = (
+                BlockScaledTensor.quantize(
+                    w.detach(), DType.MXFP8, block_shape=(32, 32)
+                ).requires_grad_()
+                for w in (w1, w2)
+            )
             check_same(chain, step(changed, 3))
     finally:
         plan.close()

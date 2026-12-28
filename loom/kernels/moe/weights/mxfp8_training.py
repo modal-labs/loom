@@ -3,7 +3,7 @@
 Weight codes use one E8M0 scale per 32x32 tile. Forward and dX read these
 same codes in the two GEMM orientations. X and dY use 1x32 scales for forward
 and dX, and independent 32x1 scales, within each expert, for dW. Forward and dX
-return BF16, while dW writes the gradient in the weight's original dtype.
+return BF16, while dW uses the weight's gradient dtype.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.numerics import DType
 
 from ...autograd import Function, FunctionCtx
@@ -29,53 +30,97 @@ if TYPE_CHECKING:
     from ..peer.native import NativePeerPlan
     from ..peer.pipeline import GateWaves
     from ..peer.projection import PackedRows
-    from ..peer.replicas import _Replicas
+    from ..peer.replicas import Replicas
     from ..routing.rows import ExpertRoutes
 
 
-def _weight_operand(master: Tensor, replicas: _Replicas | None) -> BlockScaledOperand:
+def _weight_operand(
+    weight: Tensor, replicas: Replicas | None, *, transpose: bool = False
+) -> BlockScaledOperand:
+    # The same symmetric buffer receives dW, potentially in FP32.
+    min_bytes = weight.numel() * (weight.grad_dtype or torch.float32).itemsize
+    if isinstance(weight, BlockScaledTensor):
+        # Keep the codes in storage order. Only the scale layout changes for dX.
+        codes = weight.blocks
+        scales = weight.gemm_scales(transpose=transpose)
+        if replicas is not None:
+            codes, scales = replicas.stage(
+                "parameters", (codes, scales), min_bytes=min_bytes
+            )
+        return operand(codes if transpose else codes.mT, scales, -2)
+
+    values = weight.mT if transpose else weight
     if replicas is None:
         return convert(
-            master, MXFP8Buffers.empty(master.shape, master.device)
+            values, MXFP8Buffers.empty(values.shape, values.device)
         ).operand()
 
     def cast(parts: list[Tensor]) -> None:
-        convert(master, MXFP8Buffers(*parts))
+        convert(values, MXFP8Buffers(*parts))
 
-    # The same symmetric buffer receives dW, potentially in FP32.
     staged = replicas.stage(
         "parameters",
         cast,
-        layout=MXFP8Buffers.layout(master.shape),
-        min_bytes=master.nbytes,
+        layout=MXFP8Buffers.layout(values.shape),
+        min_bytes=min_bytes,
     )
     return MXFP8Buffers(*staged).operand()
 
 
 class MXFP8ProjectionState:
-    """Keep casting metadata without holding an FSDP master across forward and backward.
+    """Keep casting metadata without holding an FSDP weight across forward and backward.
 
     Local and peer projections share the casts and weight-gradient GEMM.
-    The caller saves the master and vertical input through saved-tensor hooks.
+    The caller saves the weight and vertical input through saved-tensor hooks.
     """
 
-    def __init__(self, bank: MXFP8TrainingWeight) -> None:
-        self.weight_shape = tuple(bank.master.shape)
-        self.weight_dtype = bank.master.dtype
-        self.grad_key = bank.grad_key
+    def __init__(
+        self, weight: Tensor, grad_key: RoundingKey | None, replicas: Replicas | None
+    ) -> None:
+        if (
+            weight.ndim != 3
+            or weight.dtype not in (torch.float32, torch.bfloat16)
+            or not weight.is_cuda
+            or min(weight.shape) < 1
+            or any(w % 32 for w in weight.shape[1:])
+        ):
+            raise ValueError(
+                "expected CUDA FP32 or BF16 [experts,output,input] with 32-aligned widths"
+            )
+        if grad_key is not None and grad_key.device != weight.device:
+            raise ValueError("rounding key and expert bank must be on the same device")
+        if torch.cuda.get_device_capability(weight.device)[0] != 10:
+            raise ValueError("MXFP8 training requires a Blackwell SM100/SM103 GPU")
+        self.weight_shape = tuple(weight.shape)
+        self.weight_dtype = weight.grad_dtype or torch.float32
+        self.grad_key = grad_key
         self.live_rows = live_moe_rows()
-        self.replicas = bank.replicas
+        self.replicas = replicas
+
+    def project(
+        self,
+        x: Tensor,
+        weight: Tensor,
+        cu: Tensor,
+        *,
+        routes: ExpertRoutes | None = None,
+        waves: GateWaves | None = None,
+    ) -> Tensor:
+        e, n, k = self.weight_shape
+        shape = (2 * e, n, k) if self.replicas is not None else self.weight_shape
+        validate_projection_inputs(x, cu, shape, weight.device)
+        return MXFP8Projection.apply(x, weight, cu, self, routes, waves)
 
     def pack_down(
         self,
         x: Tensor,
-        master: Tensor,
+        weight: Tensor,
         cu: Tensor,
         *,
         save_vertical: bool,
     ) -> tuple[PackedRows, BlockScaledOperand, Tensor | None, Tensor | None]:
         """Prepare the same Down operands for scatter and local score replay."""
-        weights = _weight_operand(master, self.replicas)
+        weights = _weight_operand(weight, self.replicas)
         q, scales, vx, vs = activation_parts(
             x, cu, True, save_vertical, live_rows=self.live_rows
         )
@@ -87,7 +132,7 @@ class MXFP8ProjectionState:
         self,
         grad: Tensor,
         cu: Tensor,
-        master: Tensor | None,
+        weight: Tensor | None,
         vx: Tensor | None,
         vs: Tensor | None,
         *,
@@ -127,9 +172,8 @@ class MXFP8ProjectionState:
             )
             dx = dw = None
             if need_dx:
-                assert master is not None and qy is not None and sy is not None
-                # Recasting a transposed 32x32 tile preserves its codes and scale.
-                adjoint = _weight_operand(master.mT, self.replicas)
+                assert weight is not None and qy is not None and sy is not None
+                adjoint = _weight_operand(weight, self.replicas, transpose=True)
                 if plan is None:
                     dx = gemm(
                         operand(qy, sy, -1), adjoint, cu_seqlens_m=cu, tuned=False
@@ -141,7 +185,7 @@ class MXFP8ProjectionState:
                     parts = qy, sy.view(torch.float8_e8m0fnu), None
                     dx = scatter(parts, adjoint, cu, source, plan)
                     del parts
-                # Release the transposed weight cast before allocating dW.
+                # Release the dX operands before allocating dW.
                 del adjoint, qy, sy
             if need_dw:
                 assert vy is not None and ys is not None
@@ -202,9 +246,9 @@ class MXFP8Projection(Function):
     def forward(
         ctx: _MXFP8ProjectionCtx,
         x: Tensor,
-        master: Tensor,
+        weight: Tensor,
         cu: Tensor,
-        bank: MXFP8TrainingWeight,
+        state: MXFP8ProjectionState,
         routes: ExpertRoutes | None,
         waves: GateWaves | None,
     ) -> Tensor:
@@ -214,7 +258,7 @@ class MXFP8Projection(Function):
         from ..peer.pipeline import project_waves
 
         need_dx, need_dw = ctx.needs_input_grad[:2]
-        state = ctx.state = MXFP8ProjectionState(bank)
+        ctx.state = state
         plan = ctx.plan = routes.peer if routes is not None else None
         ctx.topk = routes.topk if routes is not None else 0
         source = routes.source if routes is not None else None
@@ -223,9 +267,9 @@ class MXFP8Projection(Function):
         save_vertical = need_dw and not checkpoint
         if not x.size(0):
             ctx.save_for_backward(cu, None, None, None, None, None)
-            return x.new_empty((0, master.size(1)))
+            return x.new_empty((0, weight.size(1)))
         with torch.cuda.device(x.device):
-            weights = _weight_operand(master, bank.replicas)
+            weights = _weight_operand(weight, state.replicas)
             rows = x
             chunk = plan.gate_chunk_rows if plan is not None else None
             pipeline = (
@@ -247,7 +291,7 @@ class MXFP8Projection(Function):
                 )
             elif waves is not None:
                 y = project_waves(
-                    rows, master.size(1), waves, partial(_project_wave, weights)
+                    rows, weight.size(1), waves, partial(_project_wave, weights)
                 )
                 # Vertical casts must respect expert boundaries across waves.
                 if save_vertical:
@@ -262,17 +306,17 @@ class MXFP8Projection(Function):
                 y = gemm(operand(qx, sx, -1), weights, cu_seqlens_m=cu, tuned=False)
         if checkpoint and need_dw:
             vx, vs = x, None
-        ctx.save_for_backward(cu, master if need_dx else None, vx, vs, source, dest)
+        ctx.save_for_backward(cu, weight if need_dx else None, vx, vs, source, dest)
         return y
 
     @staticmethod
     def backward(ctx: _MXFP8ProjectionCtx, grad: Tensor) -> tuple[Tensor | None, ...]:
-        cu, master, vx, vs, source, dest = ctx.saved_tensors
+        cu, weight, vx, vs, source, dest = ctx.saved_tensors
         need_dx, need_dw = ctx.needs_input_grad[:2]
         dx, dw = ctx.state.gradients(
             grad,
             cu,
-            master,
+            weight,
             vx,
             vs,
             need_dx=need_dx,
@@ -292,62 +336,16 @@ class MXFP8Projection(Function):
         return dx, dw, None, None, None, None
 
 
-class MXFP8TrainingWeight:
-    """View of an FP32 or BF16 expert bank, quantized afresh per projection.
-
-    Pass two such banks to loom.layers.run_moe. The same master can be
-    shared across calls, and the returned gradient accumulates on that tensor.
-    No quantized state can outlive an optimizer update. Frozen masters skip
-    saved vertical X and dW. Only dX materializes the weight transpose.
-    With grad_key, both dY orientations use independent stochastic rounding.
-    """
-
-    native_blockscaled = True
-
-    def __init__(
-        self,
-        master: Tensor,
-        *,
-        grad_key: RoundingKey | None = None,
-        replicas: _Replicas | None = None,
-    ) -> None:
-        if (
-            master.ndim != 3
-            or master.dtype not in (torch.float32, torch.bfloat16)
-            or not master.is_cuda
-        ):
-            raise ValueError("expected a CUDA FP32 or BF16 [experts,output,input] bank")
-        if grad_key is not None and grad_key.device != master.device:
-            raise ValueError("rounding key and expert bank must be on the same device")
-        if min(master.shape) < 1 or any(w % 32 for w in master.shape[1:]):
-            raise ValueError(
-                "MXFP8 training requires positive dimensions and input/output widths divisible by 32"
-            )
-        if torch.cuda.get_device_capability(master.device)[0] != 10:
-            raise ValueError("MXFP8 training requires a Blackwell SM100/SM103 GPU")
-        self.master = master
-        self.grad_key = grad_key
-        self.replicas = replicas
-
-    @property
-    def shape(self) -> torch.Size:
-        if self.replicas is None:
-            return self.master.shape
-        e, n, k = self.master.shape
-        return torch.Size((2 * e, n, k))
-
-    @property
-    def device(self) -> torch.device:
-        return self.master.device
-
-    def project(
-        self,
-        x: Tensor,
-        cu: Tensor,
-        *,
-        routes: ExpertRoutes | None = None,
-        waves: GateWaves | None = None,
-    ) -> Tensor:
-        """Project expert rows, or dispatch source tokens for a routed gate."""
-        validate_projection_inputs(x, cu, self.shape, self.device)
-        return MXFP8Projection.apply(x, self.master, cu, self, routes, waves)
+def mxfp8_project(
+    x: Tensor,
+    weight: Tensor,
+    cu: Tensor,
+    *,
+    grad_key: RoundingKey | None = None,
+    replicas: Replicas | None = None,
+    routes: ExpertRoutes | None = None,
+    waves: GateWaves | None = None,
+) -> Tensor:
+    """Project expert rows or dispatch source tokens for a routed gate."""
+    state = MXFP8ProjectionState(weight, grad_key, replicas)
+    return state.project(x, weight, cu, routes=routes, waves=waves)

@@ -238,7 +238,7 @@ def test_flash_full_finetuning(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
     configure_mxfp8_training(model, enabled=True)
     assert all(
-        bank.mxfp8_training and bank.grad_key is not None
+        bank.forward_dtype == DType.MXFP8 and bank.grad_key is not None
         for bank in model.expert_banks()
     )
     proj = model.decoder_layers()[0].self_attn.o_proj

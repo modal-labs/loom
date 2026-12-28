@@ -15,7 +15,7 @@ from torch.optim.optimizer import ParamsT
 from ..host_memory import local_memory
 from ..numerics import DType
 from ._config import validate_offload_fraction
-from .sharding import OptimizerShard, buckets, gather_weights, local
+from .sharding import OptimizerShard, buckets, gather_weights, local, refresh_weights
 
 
 def optimizer_state(
@@ -23,6 +23,7 @@ def optimizer_state(
     group: dict,
     *,
     master: bool,
+    preserved_master: Tensor | None = None,
     staging: str | torch.device | None = None,
     offload_optimizer_state: bool = False,
     moment_dtype: DType | None = None,
@@ -47,7 +48,9 @@ def optimizer_state(
         names.append("max_exp_avg_sq")
     with local_memory(param_device) if offload else nullcontext():
         if master:
-            if staging is None:
+            if preserved_master is not None:
+                param = preserved_master
+            elif staging is None:
                 # Initialize from the GPU leaf. The first update can use this
                 # copy directly and send only the updated master to the host.
                 param = param.detach().to(torch.float32, copy=True)
@@ -87,6 +90,7 @@ def fresh_optimizer(optimizer: torch.optim.Optimizer) -> torch.optim.Optimizer:
     fresh._draws = optimizer._draws
     fresh.offload_optimizer_state = optimizer.offload_optimizer_state
     fresh.offloaded = optimizer.offloaded.copy()
+    fresh.preserved_masters = optimizer.preserved_masters.copy()
     return fresh
 
 
@@ -116,6 +120,9 @@ class Optimizer(torch.optim.Optimizer, ABC):
         self.moment_dtype = moment_dtype
         self._draws: dict[Tensor, tuple[int, int, tuple[int, ...]]] = {}
         self.offloaded = self._offload_plan()
+        # Packed weights cannot recover their FP32 values after a state reset.
+        # Active optimizer state references these same tensors.
+        self.preserved_masters: dict[Tensor, Tensor] = {}
         self.discard_after_step = False
         self.gradient_multiplier: float | Tensor | None = None
         self._writeback: torch.cuda.Stream | None = None
@@ -160,6 +167,19 @@ class Optimizer(torch.optim.Optimizer, ABC):
         """A zero-copy view with the layout of the master and moments."""
         shard = self.shards.get(param) if self.shards else None
         return shard.parameter(param) if shard else param
+
+    def preserve_master(self, param: Tensor) -> None:
+        """Save the unquantized optimizer shard before packing a compute weight."""
+        source = self.state_parameter(param).detach()
+        offload = param in self.offloaded
+        with local_memory(param.device) if offload else nullcontext():
+            self.preserved_masters[param] = torch.empty_like(
+                source,
+                device="cpu" if offload else source.device,
+                pin_memory=offload,
+                dtype=torch.float32,
+                memory_format=torch.contiguous_format,
+            ).copy_(source)
 
     def synchronize_offload(self) -> None:
         """Wait for pending writes before reading pinned state on the CPU."""
@@ -269,10 +289,14 @@ class Optimizer(torch.optim.Optimizer, ABC):
             if grad.is_sparse:
                 raise RuntimeError("Loom optimizers do not support sparse gradients")
             if not self.state.get(p):
+                preserved_master = self.preserved_masters.get(p)
+                if preserved_master is not None and self.discard_after_step:
+                    preserved_master = preserved_master.clone()
                 self.state[p] = optimizer_state(
                     self.state_parameter(p),
                     group,
                     master=self.needs_master(p),
+                    preserved_master=preserved_master,
                     offload_optimizer_state=p in self.offloaded,
                     moment_dtype=self.moment_dtype,
                 )
@@ -287,7 +311,7 @@ class Optimizer(torch.optim.Optimizer, ABC):
         steps = [state["step"] for state in states]
         self._step_group(group, params, weights, grads, steps, stage)
         if weights is not leaves:
-            torch._foreach_copy_(leaves, weights)
+            refresh_weights(leaves, weights)
         return copies
 
     @abstractmethod
@@ -350,4 +374,6 @@ class Optimizer(torch.optim.Optimizer, ABC):
             for key, value in self.defaults.items():
                 group.setdefault(key, value)
         for p, entry in restored.items():
+            if p in self.preserved_masters:
+                self.preserved_masters[p] = entry["master"]
             self.state[p].update(entry)

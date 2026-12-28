@@ -93,35 +93,19 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
         layer.mlp.experts = make_experts(
             model.backbone.config, packed=True, device="meta"
         )
+    model.configure_training(TrainingConfig())
     packed = model.expert_precision(pretrained=True)
     assert batch_flop_count(model, [512, 514]) == dense_count
     assert sum(p.numel() for p in model.parameters()) == parameters
     logical = packed["logical_projection_elements"]
+    assert isinstance(logical, int)
     assert logical == dense["logical_projection_elements"]
     assert packed["resident_projection_bytes"] == logical * 17 // 32
     assert dense["resident_projection_bytes"] == logical * 2
-    assert packed["resident_format"] == "mxfp4_e2m1_e8m0"
+    assert packed["resident_dtype"] == "mxfp4"
     assert packed["forward_arithmetic"] == packed["input_gradient_arithmetic"] == "bf16"
     assert (
         packed["router_score_dtype"]
         == packed["router_weight_dtype"]
         == "torch.bfloat16"
-    )
-
-
-def test_packed_reference_metadata() -> None:
-    from loom.models.gpt_oss.experts import make_experts
-    from loom.models.moe import ExpertBank
-
-    model = build_model("gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8)
-    assert isinstance(model, GptOss)
-    for layer in model.backbone.layers:
-        layer.mlp.experts = make_experts(
-            model.backbone.config, packed=True, device="meta"
-        )
-    model.configure_training(TrainingConfig())
-    assert model.backbone.layers[0].mlp.experts.forward.__func__ is ExpertBank.forward
-    assert (
-        model.expert_precision(pretrained=True)["weight_decode"]
-        == "temporary_bf16_projection"
     )

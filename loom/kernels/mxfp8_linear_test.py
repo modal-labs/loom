@@ -49,17 +49,22 @@ def test_frozen_mxfp8_projection() -> None:
 @pytest.mark.parametrize(
     "weight_dtype, shape", [(torch.bfloat16, (3, 77)), (torch.float32, (1, 1))]
 )
-def test_mxfp8_linear(weight_dtype: torch.dtype, shape: tuple[int, int]) -> None:
+@pytest.mark.parametrize("fp32_grad", [False, True])
+def test_mxfp8_linear(
+    weight_dtype: torch.dtype, shape: tuple[int, int], fp32_grad: bool
+) -> None:
     from .mxfp8_linear import mxfp8_linear
 
     torch.manual_seed(123)
     x = torch.randn(*shape, 96, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(160, 96, device="cuda", dtype=weight_dtype, requires_grad=True)
+    if fp32_grad:
+        w.grad_dtype = torch.float32
     dy = torch.randn(*shape, 320, device="cuda", dtype=x.dtype)[..., ::2]
     y = mxfp8_linear(x, w)
     dx, dw = torch.autograd.grad(y, (x, w), dy)
     assert y.shape == dy.shape and y.dtype == dx.dtype == x.dtype
-    assert dw.shape == w.shape and dw.dtype == weight_dtype
+    assert dw.shape == w.shape and dw.dtype == w.grad_dtype
     with torch.no_grad():
         assert torch.equal(y, mxfp8_linear(x, w))
 

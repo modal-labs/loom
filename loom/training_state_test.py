@@ -9,12 +9,14 @@ from torch.distributed.tensor import DTensor
 
 from loom._sft import sft_step, train_step
 from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import Microbatch
+from loom.layers.linear import Linear
 from loom.layers.lora_config import LoRAConfig
 from loom.numerics import DType
 from loom.optimizer import AdamW, AdamWConfig
 from loom.parallelism import Parallelism
-from loom.train import Trainer, training_optimizer
+from loom.train import Trainer, temporary_update, training_optimizer
 from loom.training_state import TrainingState
 
 # DCP warns about single-process mode even with an explicit no_dist=True.
@@ -289,11 +291,20 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
 
 
 @_single_process_dcp
-def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
-    model = torch.nn.Linear(4, 3, dtype=torch.bfloat16)
+@pytest.mark.parametrize("packed", [False, True])
+def test_dcp_full_fine_tuning_weights(tmp_path: Path, packed: bool) -> None:
+    model = Linear(32, 32, bias=True, dtype=torch.bfloat16)
+    model.mxfp8_training = packed
     model.register_parameter("tied", model.get_parameter("weight"))
+    initial = model.weight.detach().float()
     state = TrainingState(*training_optimizer(model, torch.device("cpu"), 1e-3))
-    model.weight.grad = torch.ones_like(model.weight, dtype=torch.float32)
+    if packed:
+        with temporary_update(model, state.optimizer) as scratch:
+            model.weight.grad = torch.randn(model.weight.shape)
+            scratch.step()
+        assert not state.optimizer.state
+        assert torch.equal(state.state_dict()["model"]["weight"], initial)
+    model.weight.grad = torch.ones(model.weight.shape)
     state.optimizer.step()  # The bias has no Adam state yet.
     master = state.optimizer.state[model.weight]["master"].clone()
     bias = model.bias.detach().clone()
@@ -309,14 +320,30 @@ def test_dcp_full_fine_tuning_weights(tmp_path: Path) -> None:
 
     state.optimizer.state.clear()
     for p in model.parameters():
-        p.detach().zero_()
+        p.detach().copy_(torch.zeros(p.shape))
     weights = state.model_state_dict()
     dcp.load({"train": weights}, checkpoint_id=path)
     state.load_state_dict(weights)
-    assert not state.optimizer.state and torch.equal(model.weight, master.bfloat16())
+    assert not state.optimizer.state
+    if packed:
+        expected = BlockScaledTensor.quantize(master, DType.MXFP8, block_shape=(32, 32))
+        assert isinstance(model.weight, BlockScaledTensor)
+        assert torch.equal(
+            model.weight.blocks.view(torch.uint8), expected.blocks.view(torch.uint8)
+        )
+        assert torch.equal(model.weight.scales, expected.scales)
+        assert torch.equal(state.model_state_dict()["model"]["weight"], master)
+    else:
+        assert torch.equal(model.weight, master.bfloat16())
     dcp.load({"train": state}, checkpoint_id=path)
     assert torch.equal(state.optimizer.state[model.weight]["master"], master)
     assert torch.equal(model.bias, bias) and model.bias not in state.optimizer.state
+    if packed:
+        restored = state.optimizer.state[model.weight]["master"]
+        state.optimizer.state.clear()
+        model.weight.grad = torch.zeros(model.weight.shape)
+        state.optimizer.step()
+        assert state.optimizer.state[model.weight]["master"] is restored
 
 
 @_single_process_dcp

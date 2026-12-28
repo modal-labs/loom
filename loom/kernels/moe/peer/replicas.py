@@ -25,7 +25,6 @@ from ...triton_utils import next_power_of_2
 from ..torch_mlp import ReloadableWeight, is_dense_weight
 from ..weights.blockscaled import NativePeerWeight
 from ..weights.fp8_block import FP8BlockWeight
-from ..weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from torch.distributed._symmetric_memory import _SymmetricMemory
@@ -208,7 +207,7 @@ class ExpertReload:
 
     def load(self, home: Tensor) -> Tensor:
         # This projection consumes the scratch before the next pool operation.
-        replicas = _Replicas(self.ids, self.pool)
+        replicas = Replicas(self.ids, self.pool)
         return replicas.stage("parameters", [home])[0]
 
 
@@ -237,7 +236,7 @@ def _replica_bytes(home_bytes: int) -> int:
 
 
 @dataclass(slots=True)
-class _Replicas:
+class Replicas:
     ids: Tensor
     pool: ReplicaPool
     pending: _SymmetricMemory | None = None
@@ -370,10 +369,6 @@ class _Replicas:
     def weight(self, key: str, bank: ExpertWeight) -> ExpertWeight:
         if isinstance(bank, NativePeerWeight):
             return self.native(key, bank)
-        if isinstance(bank, MXFP8TrainingWeight):
-            return MXFP8TrainingWeight(
-                bank.master, grad_key=bank.grad_key, replicas=self
-            )
         if isinstance(bank, Tensor) and bank.requires_grad:
             return self.parameters([bank])[0]
         e, n, k = bank.shape
@@ -408,8 +403,7 @@ def _unpack_lora(factors: tuple[Tensor, ...], stacked: Tensor) -> tuple[Tensor, 
 
 
 def replicate_experts(
-    replica_ids: Tensor,
-    pool: ReplicaPool,
+    replicas: Replicas,
     gate_up: ExpertWeight,
     down: ExpertWeight,
     gate_up_bias: Tensor | None,
@@ -418,15 +412,15 @@ def replicate_experts(
     output_norm: ExpertOutputNorm | None = None,
     *,
     reload: ExpertReload | None = None,
+    defer_weights: bool = False,
 ) -> _ExpertParams:
     """Add a temporary guest bank according to the same placement on every rank."""
-    if replica_ids.dtype != torch.int64 or replica_ids.shape != (
-        pool.group.size(),
+    if replicas.ids.dtype != torch.int64 or replicas.ids.shape != (
+        replicas.pool.group.size(),
         gate_up.shape[0],
     ):
         raise ValueError("expected a placement per local expert and EP rank")
-    replicas = _Replicas(replica_ids.contiguous(), pool)
-    if reload is None:
+    if reload is None and not defer_weights:
         gate_up = replicas.weight("gate", gate_up)
         down = replicas.weight("down", down)
     parts = [x for x in (gate_up_bias, down_bias) if x is not None]

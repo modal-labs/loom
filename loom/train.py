@@ -360,6 +360,10 @@ class Trainer:
                 optimizer=config.optimizer,
                 offload_optimizer_state=config.offload_optimizer_state,
             )
+            if getattr(model, "mxfp8_training", False):
+                from .parameter_policy import configure_parameter_numerics
+
+                self.policies = configure_parameter_numerics(model, parallelism=layout)
             self._bind(optimizer)
             _warmup_moe_graphs(self.model)
         except BaseException:
@@ -979,6 +983,7 @@ def temporary_update(
     saved = [p.detach().clone() for p in params]
     # Keep warmup on the same optimizer path, including any FP32 masters.
     from .optimizer.base import fresh_optimizer
+    from .optimizer.sharding import refresh_weights
 
     scratch = fresh_optimizer(optimizer)
     if isinstance(scratch, Optimizer):
@@ -993,7 +998,7 @@ def temporary_update(
             scratch.zero_grad(set_to_none=True)
             scratch.state.clear()
             with torch.no_grad():
-                torch._foreach_copy_(params, saved)
+                refresh_weights(params, saved)
 
 
 def batch_flop_count(

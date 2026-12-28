@@ -72,9 +72,7 @@ LOOM_GPU=B300:2 uv run modal run -m modal_train::main \
     --model qwen3.5-4b --lora-rank 0 --cp 2 --fsdp 2
 ```
 
-BF16 is the default. On Blackwell, add `--training-precision mxfp8` or set
-`TrainingConfig(training_precision=DType.MXFP8)` to run the wide decoder
-projections and routed experts in MXFP8.
+BF16 is the default. On Blackwell, use `--training-precision mxfp8` or `TrainingConfig(training_precision=DType.MXFP8)` for wide decoder projections and routed experts. Loom packs weights directly from the FP32 masters and reuses them for forward and backward. FSDP and ZeRO-1 must preserve complete 32×32 tiles. If no axis splits evenly, Loom reports the weight shape and sharding degrees at startup.
 
 We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](https://github.com/modal-labs/spindle). Across the last three checkpoints (steps 90, 95, and 100), pass@1 on SWE-Bench Pro V2 Hard51 averaged **38.9% with full fine-tuning** and **33.0% with LoRA**. The base model scored 33.3%.
 
@@ -278,22 +276,7 @@ For full fine-tuning, `TrainingConfig(optimizer=MuonAdamWConfig())` or `--optimi
 
 ### Mixture of experts
 
-There is a shared MoE runner: [`build_moe_plan`](loom/layers/moe.py) selects [kernels](loom/kernels/moe/) and sets up reusable communication buffers. Pass weights to `run_moe` each time so FSDP can release them after forward.
-
-```python
-from loom.layers import build_moe_plan, run_moe
-
-plan = build_moe_plan(device, activation="swiglu")
-try:
-    output = run_moe(plan, states, expert_ids, scores, gate_up, down)
-    loss_fn(output).backward()
-finally:
-    plan.close()
-```
-
-Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. For EP, pass both `group` and `peer=MoEWorkspace(...)` to `build_moe_plan`. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
-
-Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient GEMMs write directly to source GPUs. Trainable MXFP8 weights need a separate return step for FP32 weight gradients.
+Loom balances routed experts across GPUs and overlaps communication with computation. The [MoE API](loom/layers/moe.py) supports both local and expert-parallel execution.
 
 | Frozen expert format | Blackwell | Hopper |
 | --- | --- | --- |

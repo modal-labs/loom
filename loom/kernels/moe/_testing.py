@@ -10,6 +10,7 @@ from torch import Tensor
 from torch.distributed._functional_collectives import wait_tensor
 
 from loom.layers.moe import MoEPlan, run_moe
+from loom.layers.moe_config import MoEGradKeys
 
 from .routing.rows import CombineRows, DispatchRows, ExpertOutputNorm
 
@@ -31,6 +32,7 @@ def reference_moe(
     output_norm: ExpertOutputNorm | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
+    grad_keys: MoEGradKeys = MoEGradKeys(),
 ) -> Tensor:
     """Send each route to its owner, run a local MoE, then combine at the source."""
     assert plan.group is None
@@ -77,15 +79,16 @@ def reference_moe(
             output_norm=output_norm,
             lora=lora,
             adapter_slots=slots,
+            grad_keys=grad_keys,
         )
     else:
         # No GEMM on an idle owner, but keep its zero gradients and dispatch edge.
-        y = rows
+        from .torch_mlp import empty_expert_output
+
         norm_weight = output_norm.weight if output_norm is not None else None
-        banks = gate_up, down, gate_up_bias, down_bias, norm_weight
-        for param in (*banks, *(lora or ())):
-            if isinstance(param, Tensor) and param.requires_grad:
-                y = y + param[:0].sum().to(rows.dtype)
+        y = empty_expert_output(
+            rows, gate_up, down, gate_up_bias, down_bias, norm_weight, *(lora or ())
+        )
 
     if adapter_slots is not None:
         y = y[by_slot.argsort()]

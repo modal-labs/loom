@@ -29,7 +29,7 @@ from loom.layers.moe import (
     gated_moe_flops,
     run_moe,
 )
-from loom.layers.moe_config import MoEActivation
+from loom.layers.moe_config import MoEActivation, MoEGradKeys
 from loom.numerics import DType
 
 from .base import Model
@@ -133,7 +133,6 @@ class ExpertBank(BlockScaledModule):
 
     grad_key: RoundingKey | None = None
     repeat_grad_keys: tuple[RoundingKey, ...] = ()
-    mxfp8_training = False
     gate_up_proj: nn.Parameter
     gate_proj: nn.Parameter
     up_proj: nn.Parameter
@@ -224,8 +223,8 @@ class ExpertBank(BlockScaledModule):
     def activation_format(self) -> DType:
         return (
             self._activation_format
-            if self.forward_dtype.is_block_scaled
-            else DType.BF16
+            if self.forward_dtype == self.weight_format
+            else self.forward_dtype
         )
 
     @property
@@ -252,58 +251,38 @@ class ExpertBank(BlockScaledModule):
     def num_experts(self) -> int:
         return self.down_proj.size(0)
 
-    def precision_metrics(self) -> dict[str, object]:
-        trainable = self.down_proj.requires_grad
-        compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
-        metrics: dict[str, object] = {
-            "resident_dtype": self.weight_format,
-            "forward_arithmetic": compute,
-            "input_gradient_arithmetic": compute,
-            "weight_gradient_arithmetic": compute if trainable else None,
-            "experts_per_rank": self.num_experts,
-            "expert_projection_weight_gradients": trainable,
-        }
+    def projection_weights(self) -> tuple[nn.Parameter, ...]:
+        if self.weight_format == DType.FP8_BLOCK:
+            return self.gate_proj, self.up_proj, self.down_proj
+        return self.gate_up_proj, self.down_proj
 
-        if self.forward_dtype.is_block_scaled:
-            metrics.update(
-                forward_arithmetic=self.forward_dtype,
-                forward_activation_dtype=self.activation_format,
-                input_gradient_arithmetic=self.backward_dtype,
-            )
-        return metrics
-
-    def projection_grad_keys(
-        self, visit: int
-    ) -> tuple[RoundingKey | None, RoundingKey | None]:
+    def projection_grad_keys(self, visit: int) -> MoEGradKeys:
         key = self.grad_key
         if key is None:
-            return None, None
+            return MoEGradKeys()
         if visit and self.repeat_grad_keys:
             key = self.repeat_grad_keys[visit - 1]
-        gate, down = key.site("gate_up_proj"), key.site("down_proj")
+        gate_up, down = key.site("gate_up_proj"), key.site("down_proj")
         if visit and not self.repeat_grad_keys:
-            return gate.site("repeat"), down.site("repeat")
-        return gate, down
+            gate_up, down = gate_up.site("repeat"), down.site("repeat")
+        return MoEGradKeys(gate_up=gate_up, down=down)
+
+    @property
+    def operand_formats(self) -> tuple[DType, DType]:
+        # The CPU reference always decodes MXFP4 checkpoints.
+        if self.weight_format == DType.MXFP4 and self.down_proj.device.type == "cpu":
+            return DType.BF16, DType.BF16
+        return self.forward_dtype, self.activation_format
 
     def operands(
         self, pass_index: int = 0
     ) -> tuple[cute_mlp.ExpertWeight, cute_mlp.ExpertWeight]:
         if self.weight_format.is_block_scaled:
-            if self.forward_dtype == DType.BF16 or (
-                self.weight_format == DType.MXFP4
-                and self.down_proj.device.type == "cpu"
-            ):
+            forward_dtype, _ = self.operand_formats
+            if forward_dtype == DType.BF16:
                 return decoded_operands(self)
             return self.native.get(self, pass_index)
-        if not self.mxfp8_training:
-            return self.gate_up_proj, self.down_proj
-        from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-
-        gate, down = self.projection_grad_keys(pass_index)
-        return (
-            MXFP8TrainingWeight(self.gate_up_proj, grad_key=gate),
-            MXFP8TrainingWeight(self.down_proj, grad_key=down),
-        )
+        return self.gate_up_proj, self.down_proj
 
     def local_backend(self) -> str:
         weight = self.down_proj
@@ -361,9 +340,12 @@ class ExpertBank(BlockScaledModule):
                 raise RuntimeError(
                     "reserve the peer workspace before using sharded experts"
                 )
+            forward_dtype, activation_format = self.operand_formats
             plan = build_moe_plan(
                 x.device,
                 activation=self.activation,
+                forward_dtype=forward_dtype,
+                activation_format=activation_format,
                 backend=self.local_backend(),
                 save_preactivation=None,
             )
@@ -382,6 +364,9 @@ class ExpertBank(BlockScaledModule):
             indices,
             scores,
             *self.operands(pass_index),
+            grad_keys=MoEGradKeys()
+            if self.weight_format.is_block_scaled
+            else self.projection_grad_keys(pass_index),
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
             output_norm=norm,
@@ -432,6 +417,20 @@ class SharedExpertMoE(nn.Module):
             top_k=self.gate.top_k,
             input_grad=input_grad,
         )
+
+
+def resident_projection_bytes(*banks: ExpertBank) -> int:
+    """Count local allocations once, including cached operands that alias weights."""
+    from loom.optimizer.sharding import local
+
+    parts = []
+    for bank in banks:
+        for weight in bank.projection_weights():
+            w = local(weight)
+            parts.extend(w.parts if isinstance(w, BlockScaledTensor) else (w,))
+        for operand in bank.native.first or ():
+            parts.extend((operand.forward_operand.qdata, operand.forward_operand.scale))
+    return sum(storage.nbytes() for storage in {t.untyped_storage() for t in parts})
 
 
 class RoutedModel(Model):
@@ -580,13 +579,13 @@ class RoutedModel(Model):
         # Some checkpoint formats also support transient BF16 projections.
         if allow_decode:
             for bank in banks:
-                bank.forward_dtype = (
-                    bank.weight_format if family == "blackwell" else DType.BF16
-                )
+                if bank.weight_format.is_block_scaled:
+                    bank.forward_dtype = (
+                        bank.weight_format if family == "blackwell" else DType.BF16
+                    )
         key = (
             model_rounding_key(self)
-            if mode == "stochastic"
-            and (first.forward_dtype.is_block_scaled or first.mxfp8_training)
+            if mode == "stochastic" and first.forward_dtype.is_block_scaled
             else None
         )
         for i, bank in enumerate(banks):
@@ -607,9 +606,16 @@ class RoutedModel(Model):
         banks = self.expert_banks()
         bank = banks[0]
         group = self.expert_parallel.group if self.expert_parallel is not None else None
+        # Mixed native formats can share one plan and peer workspace.
+        formats = {b.operand_formats for b in banks}
+        forward_dtype, activation_format = (
+            bank.operand_formats if len(formats) == 1 else (None, None)
+        )
         plan = build_moe_plan(
             bank.down_proj.device,
             group=group,
+            forward_dtype=forward_dtype,
+            activation_format=activation_format,
             backend=bank.local_backend() if peer is None else "auto",
             activation=bank.activation,
             save_preactivation=self._save_preactivation,
@@ -652,8 +658,6 @@ class RoutedModel(Model):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
-                compute=DType.MXFP8 if self.mxfp8_training else bank.forward_dtype,
-                mxfp8_training=self.mxfp8_training,
             )
         )
         self.peer_tokens_per_rank = tokens_per_rank
@@ -669,7 +673,52 @@ class RoutedModel(Model):
             self.peer_tokens_per_rank = 0
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        return self.expert_banks()[0].precision_metrics()
+        """Report actual expert storage separately from projection arithmetic."""
+        from loom.optimizer.sharding import local
+
+        banks = self.expert_banks()
+        first = banks[0]
+        ep = self.expert_parallel
+        degree = ep.group.size() if ep is not None else 1
+        sharded = set(self.expert_sharded_parameters()) if ep is not None else set()
+        weights = [w for bank in banks for w in bank.projection_weights()]
+
+        def formats(values: Iterator[DType]) -> DType | tuple[DType, ...]:
+            unique = tuple(dict.fromkeys(values))
+            return unique[0] if len(unique) == 1 else unique
+
+        def storage(weight: Tensor) -> DType:
+            shard = local(weight)
+            return (
+                shard.format
+                if isinstance(shard, BlockScaledTensor)
+                else DType.from_torch(shard.dtype)
+            )
+
+        trainable = first.down_proj.requires_grad
+        if first.weight_format.is_block_scaled or first.forward_dtype.is_block_scaled:
+            forward = formats(b.forward_dtype for b in banks)
+            activation = formats(b.activation_format for b in banks)
+            backward = formats(b.backward_dtype for b in banks)
+        else:
+            forward = activation = backward = DType.from_torch(first.down_proj.dtype)
+        return {
+            "resident_dtype": formats(storage(w) for w in weights),
+            "resident_projection_bytes": resident_projection_bytes(*banks),
+            "logical_projection_elements": degree * sum(w.numel() for w in weights),
+            "forward_arithmetic": forward,
+            "forward_activation_dtype": activation,
+            "input_gradient_arithmetic": backward,
+            "weight_gradient_arithmetic": forward if trainable else None,
+            "experts_per_rank": first.num_experts,
+            "expert_projection_weight_gradients": trainable,
+            "expert_adapter_parameters": sum(
+                p.numel() * (degree if p in sharded else 1)
+                for b in banks
+                if b.expert_lora is not None
+                for p in b.expert_lora.parameters()
+            ),
+        }
 
 
 @torch.no_grad()

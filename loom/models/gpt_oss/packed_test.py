@@ -15,8 +15,8 @@ from loom.models import build_model
 from loom.models._testing import write_snapshot
 from loom.models.gpt_oss.experts import make_experts
 from loom.models.gpt_oss.loader import load_packed_snapshot
-from loom.models.gpt_oss.metrics import resident_projection_bytes
 from loom.models.gpt_oss.model import GptOss
+from loom.models.moe import resident_projection_bytes
 from loom.train import TrainingConfig
 
 if TYPE_CHECKING:
@@ -97,10 +97,6 @@ def test_packed_experts_use_transient_bf16(
         == precision["input_gradient_arithmetic"]
         == "bf16"
     )
-    assert precision["weight_decode"] == "temporary_bf16_projection"
-    assert precision["projection_backend"] == (
-        "hopper_transient_bf16" if family else "torch_transient_bf16"
-    )
 
 
 @pytest.mark.gpu(sm=(100, 103))
@@ -123,8 +119,6 @@ def test_blackwell_packed_experts_use_w4a8() -> None:
         == precision["input_gradient_arithmetic"]
         == "mxfp8"
     )
-    assert precision["weight_decode"] == "native_blockscaled_mma"
-    assert precision["projection_backend"] == "cute_blockscaled_grouped_mm"
     for projection, weight in ((gate_up, bank.gate_up_proj), (down, bank.down_proj)):
         assert isinstance(projection, NativePeerWeight)
         assert projection.weight_format == DType.MXFP4

@@ -80,10 +80,10 @@ class NativeOperands:
         activation = bank.activation_format
 
         def prepare(visit: int) -> Pair:
-            gate, down = bank.projection_grad_keys(visit)
+            keys = bank.projection_grad_keys(visit)
             return (
-                self._projection(lambda: bank.gate_up_proj, activation, gate),
-                self._projection(lambda: bank.down_proj, activation, down),
+                self._projection(lambda: bank.gate_up_proj, activation, keys.gate_up),
+                self._projection(lambda: bank.down_proj, activation, keys.down),
             )
 
         if self.reload:
@@ -113,10 +113,10 @@ class NativeOperands:
 
         # Repeated visits share the scale layout with independent rounding.
         if pass_index not in self.repeat:
-            gate, down = bank.projection_grad_keys(pass_index)
+            keys = bank.projection_grad_keys(pass_index)
             self.repeat[pass_index] = (
-                replace(self.first[0], grad_key=gate),
-                replace(self.first[1], grad_key=down),
+                replace(self.first[0], grad_key=keys.gate_up),
+                replace(self.first[1], grad_key=keys.down),
             )
         return self.repeat[pass_index]
 

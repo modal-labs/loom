@@ -79,6 +79,8 @@ def test_checkpoint_and_meta_load(fmt: DType) -> None:
         model.load_state_dict({"0.proj_blocks": weight.blocks}, strict=False)
     with pytest.raises(ValueError):
         weight.chunk(2, -1)
+    with pytest.raises(ValueError, match="only 32×32"):
+        weight.requires_grad_()
 
 
 def test_per_token_nvfp4_without_outer_scale() -> None:
@@ -162,6 +164,31 @@ def test_mxfp8_views_and_shards(block_shape: tuple[int, int]) -> None:
                 x.narrow(-2, 1, 32)
 
 
+def test_mxfp8_trainable_shard() -> None:
+    master = torch.randn(64, 96)
+    layer = _Bank(BlockScaledTensor.quantize(master, DType.MXFP8, block_shape=(32, 32)))
+    assert layer.state_dict().keys() == {"proj_blocks", "proj_scales"}
+    weight = layer.proj.requires_grad_()
+    assert layer.state_dict().keys() == {"proj"}
+    master[:, 32:].neg_()
+    weight.detach().narrow(1, 32, 64).copy_(master[:, 32:])
+    _check(
+        weight, BlockScaledTensor.quantize(master, DType.MXFP8, block_shape=(32, 32))
+    )
+    with pytest.raises(ValueError, match="align"):
+        weight.narrow(1, 16, 64)
+
+
+def test_idle_expert_has_dense_zero_gradient() -> None:
+    from loom.kernels.moe.torch_mlp import empty_expert_output
+
+    weight = _mxfp8_bank((32, 32)).requires_grad_()
+    x = torch.empty(0, 64, dtype=torch.bfloat16, requires_grad=True)
+    dx, dw = torch.autograd.grad(empty_expert_output(x, weight).sum(), (x, weight))
+    assert dx.shape == x.shape
+    torch.testing.assert_close(dw, torch.zeros(weight.shape, dtype=torch.float32))
+
+
 def test_mxfp8_rejects_mismatched_layouts() -> None:
     tiled, rows = _mxfp8_bank((32, 32)), _mxfp8_bank((1, 32))
     with pytest.raises(TypeError, match="packed_cast"):
@@ -236,6 +263,8 @@ def _worker(rank: int, root: Path) -> None:
             cases = [(0, bank)]
             if bank.ndim == 3:
                 cases.extend([(1, bank), (1, bank[:1])])
+                if bank.is_mxfp8_2d:
+                    cases.extend([(2, bank), (0, bank[0]), (1, bank[0])])
             for dim, weight in cases:
                 assert isinstance(weight, BlockScaledTensor)
                 model = nn.Sequential(_Bank(weight.clone()))

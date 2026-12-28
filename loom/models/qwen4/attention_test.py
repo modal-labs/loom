@@ -23,6 +23,7 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
 from loom import DType, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._sft import sft_step, train_step
 from loom._testing import full_logits, run_cpu_workers
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import PackedDocuments, _deterministic_training
 from loom.kernels.attention.qsa.select import prepare_index
 from loom.kernels.residual.hyper_connection import inject
@@ -418,9 +419,15 @@ def _full_finetuning(rank: int, store: str, ep: int, precision: DType) -> None:
                     for key, value in values.items():
                         if isinstance(value, DTensor):
                             value = value.to_local()
-                        snapshot[f"{name}.{key}"] = (
-                            value.detach().flatten().view(torch.uint8).clone()
+                        parts = (
+                            value.parts
+                            if isinstance(value, BlockScaledTensor)
+                            else (value,)
                         )
+                        for i, part in enumerate(parts):
+                            snapshot[f"{name}.{key}.{i}"] = (
+                                part.detach().flatten().view(torch.uint8).clone()
+                            )
                 return snapshot
 
             # Replay an update with live FP32 masters and moments.

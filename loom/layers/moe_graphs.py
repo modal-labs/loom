@@ -23,7 +23,9 @@ from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights
 
 if TYPE_CHECKING:
+    from ..numerics import DType
     from .moe import _ExpertParams
+    from .moe_config import MoEGradKeys
 
 _SPACING = 1024
 
@@ -126,6 +128,7 @@ class _LayerBuffers:
             scores,
             w.gate_up,
             w.down,
+            grad_keys=w.grad_keys,
             gate_up_bias=w.gate_up_bias,
             down_bias=w.down_bias,
             output_norm=w.output_norm,
@@ -322,6 +325,7 @@ class MoEGraphs:
         self.active = False
         self.index = 0
         self.plan: MoEPlan | None = None
+        self.operand_formats: tuple[DType | None, DType | None] = (None, None)
         self.generation = 0
         self.replica_buffers: tuple[object, ...] = ()
         self.recomputing = False
@@ -351,12 +355,14 @@ class MoEGraphs:
         generation = plan._replicas.generation if plan._replicas is not None else 0
         if (
             self.plan is None
+            or self.operand_formats != plan.operand_formats
             or (plan.uses_peer and self.plan is not plan)
             or self.generation != generation
         ):
             self.close()
             self.generation = generation
             self.plan = plan
+            self.operand_formats = plan.operand_formats
 
     def _factors(self, lora: tuple[Tensor, ...]) -> _Factors:
         # The variable bank is copied into each forward's tape. Fixed factors
@@ -375,10 +381,13 @@ class MoEGraphs:
         slots: Tensor | None,
         batch: ExpertBatch,
         params: _ExpertParams,
+        grad_keys: MoEGradKeys,
     ) -> Tensor | None:
         tokens, maximum = states.size(0), batch.max_tokens
         gate_up, down, gate_up_bias, down_bias, lora, output_norm = params
-        weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias, output_norm)
+        weights = ExpertWeights(
+            gate_up, down, gate_up_bias, down_bias, output_norm, grad_keys
+        )
         i = self.index
         if i == 0 and not self.recomputing:
             self._check_storage(plan)
@@ -402,6 +411,8 @@ class MoEGraphs:
                 self.capture.max_rows.fill_(maximum * self.topk)
         if self.plan is not plan and plan.group is not None:
             raise RuntimeError("MoE replay requires one peer workspace")
+        if self.operand_formats != plan.operand_formats:
+            raise RuntimeError("MoE replay requires consistent operand formats")
         self.index += 1
         # Whole-layer checkpointing can also rebuild packed scales per call.
         if self.staging is None and (
@@ -416,8 +427,8 @@ class MoEGraphs:
             self.pending.append((weights, self._factors(lora or ())))
             return None
         graphs = self.buckets[self.key]
-        if i >= len(graphs) or (
-            self.staging is None and not graphs[i].layer.weights.matches(weights)
+        if i >= len(graphs) or not graphs[i].layer.weights.matches(
+            weights, staged=self.staging is not None
         ):
             raise RuntimeError(
                 "Expert weights or call order changed after MoE graph capture"
@@ -468,7 +479,12 @@ class MoEGraphs:
             # One weight-gradient scratch per projection, copied out
             # before a subsequent layer overwrites it.
             base_grads = tuple(
-                torch.empty_like(p) for p in self.pending[0][0].parameters()
+                torch.empty(
+                    p.shape, device=p.device, dtype=p.grad_dtype or torch.float32
+                )
+                if p.grad_dtype != p.dtype
+                else torch.empty_like(p)
+                for p in self.pending[0][0].for_capture().parameters()
             )
             for w, factors in self.pending:
                 if self.layers:

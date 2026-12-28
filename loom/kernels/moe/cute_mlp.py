@@ -12,7 +12,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
-from ...layers.moe_config import MoEActivation
+from ...layers.moe_config import MoEActivation, MoEGradKeys
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from ..lora import lora_linear
@@ -24,21 +24,16 @@ from .lora import (
     validate_factors,
 )
 from .routing.rows import ExpertOutputNorm, ExpertRoutes
-from .torch_mlp import (
-    empty_expert_output,
-    is_dense_weight,
-    is_native_weight,
-    split_weight,
-)
+from .torch_mlp import empty_expert_output, is_dense_weight, split_weight
 from .weights.blockscaled import NativePeerWeight
-from .weights.mxfp8_training import MXFP8TrainingWeight
+from .weights.mxfp8_training import MXFP8ProjectionState
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
 
     from .torch_mlp import DecodableWeight
 
-    ExpertWeight = Tensor | DecodableWeight | NativePeerWeight | MXFP8TrainingWeight
+    ExpertWeight = Tensor | DecodableWeight | NativePeerWeight
 
 
 @lru_cache(maxsize=32)
@@ -132,7 +127,7 @@ def _project_bank(
     cu: Tensor,
     config: GemmConfig | None = None,
 ) -> Tensor:
-    if is_native_weight(bank):
+    if isinstance(bank, NativePeerWeight):
         return bank.project(x, cu)
     return _ExpertProjection.apply(x, bank, cu, config, None)
 
@@ -248,6 +243,8 @@ def routed_mlp(
     down: ExpertWeight,
     *,
     routes: ExpertRoutes | None = None,
+    forward_dtype: DType | None = None,
+    grad_keys: MoEGradKeys = MoEGradKeys(),
     adapter_ends: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     shared_reduced: Tensor | None = None,
@@ -262,9 +259,8 @@ def routed_mlp(
     ends contains exclusive row ends in expert order. It must be int32,
     nondecreasing, and end at M. Repeated ends denote empty experts. gate_up
     is [E,2I,H] with interleaved gate/up rows, or [E,I,H] for squared
-    ReLU. Down is [E,H,I]. Each bank is a BF16 tensor (trainable or
-    frozen), a frozen packed weight, or a prepared native block-scaled
-    bank. Without routes, the caller supplies and receives expert-sorted rows.
+    ReLU. Down is [E,H,I]. Trainable MXFP8 accepts either dense weights or
+    packed 32x32 tiles. Without routes, inputs and outputs are in expert order.
     With routes, the input and output are in token order. Gate/up gathers
     source rows and the down projection combines results in top-k order.
 
@@ -289,15 +285,18 @@ def routed_mlp(
     if rows.ndim != 2 or rows.dtype != torch.bfloat16 or not rows.is_cuda:
         raise ValueError("routed_mlp requires a 2D CUDA BF16 input")
     peer = routes.peer if routes is not None else None
-    peer_projection = peer is not None and not isinstance(gate_up, MXFP8TrainingWeight)
+    mx_training = forward_dtype == DType.MXFP8 and isinstance(gate_up, Tensor)
+    peer_projection = peer is not None and not mx_training
     if not peer_projection and torch.cuda.get_device_capability(rows.device)[0] != 10:
         raise ValueError("routed_mlp requires a Blackwell SM100/SM103 GPU")
-    experts, width, hidden = gate_up.shape
+    replicas = peer.replicas if peer is not None else None
+    count, width, hidden = gate_up.shape
+    experts = 2 * count if replicas is not None else count
     intermediate = width // 2 if gated else width
     if (
         (gated and width % 2)
         or rows.size(1) != hidden
-        or tuple(down.shape) != (experts, hidden, intermediate)
+        or tuple(down.shape) != (count, hidden, intermediate)
         or ends.dtype != torch.int32
         or ends.shape != (experts,)
         or ends.device != rows.device
@@ -305,7 +304,9 @@ def routed_mlp(
         raise ValueError("incompatible expert projection shapes or cumulative ends")
     for weight in (gate_up, down):
         if weight.device != rows.device or (
-            isinstance(weight, torch.Tensor) and weight.dtype != rows.dtype
+            not mx_training
+            and isinstance(weight, Tensor)
+            and weight.dtype != rows.dtype
         ):
             raise ValueError("expert banks must be BF16 or packed, on the input device")
     for bias, channels in ((gate_up_bias, width), (down_bias, hidden)):
@@ -327,17 +328,16 @@ def routed_mlp(
             raise ValueError(
                 "peer projections require contiguous BF16 biases, frozen for packed banks"
             )
-    native = is_native_weight(gate_up)
-    if (
-        native != is_native_weight(down)
-        or (native and type(gate_up) is not type(down))
-        or (
-            isinstance(gate_up, NativePeerWeight)
-            and isinstance(down, NativePeerWeight)
-            and gate_up.weight_format != down.weight_format
-        )
-    ):
-        raise ValueError("both expert banks must use the same native block-scaled path")
+    mx_gate = mx_down = None
+    if mx_training:
+        if (
+            lora is not None
+            or not isinstance(gate_up, Tensor)
+            or not isinstance(down, Tensor)
+        ):
+            raise ValueError("MXFP8 training requires two tensor weights without LoRA")
+        mx_gate = MXFP8ProjectionState(gate_up, grad_keys.gate_up, replicas)
+        mx_down = MXFP8ProjectionState(down, grad_keys.down, replicas)
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
     if lora is not None and peer is None:
@@ -370,7 +370,11 @@ def routed_mlp(
     tile_n = (
         256 if save_preactivation and hidden % 256 == intermediate % 256 == 0 else 128
     )
-    config = None if native or peer_projection else _config(rows.device, tile_n)
+    config = (
+        None
+        if peer or mx_gate or isinstance(gate_up, NativePeerWeight)
+        else _config(rows.device, tile_n)
+    )
     lora_cu = cu if adapter_ends is None else F.pad(adapter_ends, (1, 0))
     adapter = None
     if lora is not None:
@@ -404,6 +408,7 @@ def routed_mlp(
         activation,
         save_preactivation,
         lora=adapter,
+        mx=mx_gate,
         bias=gate_up_bias,
         down_scales=down.expert_scales
         if peer_projection and isinstance(down, NativePeerWeight)
@@ -420,6 +425,7 @@ def routed_mlp(
         activation,
         save_preactivation,
         lora=adapter,
+        mx=mx_down,
         bias=down_bias,
         output_norm=output_norm,
         config=config,

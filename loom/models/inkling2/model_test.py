@@ -28,6 +28,9 @@ def test_text_adapter_layout(name: str, layers: int, dense_parameters: int) -> N
     per_bank = 3 * 32 * (width + c.n_routed_experts * c.intermediate_size)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     assert trainable == dense_parameters + layers * per_bank
+    metrics = model.expert_precision(pretrained=True)
+    assert metrics["expert_adapter_parameters"] == layers * per_bank
+    assert metrics["resident_dtype"] == ("nvfp4", "mxfp8")
     expected = {
         f"model.llm.layers.{i}.attn.{target}"
         for i in range(layers)

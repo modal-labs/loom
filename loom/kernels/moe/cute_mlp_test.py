@@ -154,9 +154,9 @@ def test_expert_bias_skewed_segments() -> None:
 def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     from loom.kernels.moe.cute_mlp import routed_mlp
     from loom.kernels.moe.routing.rows import CombineRows, DispatchRows
-    from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
     from loom.kernels.rounding import RoundingKey
-    from loom.layers.moe import _project_source, build_moe_plan, run_moe
+    from loom.layers import MoEGradKeys, build_moe_plan, run_moe
+    from loom.layers.moe import _project_source
     from loom.numerics import DType
 
     torch.manual_seed(35)
@@ -180,12 +180,11 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     else:
         lora = None
         trainable = (gate.requires_grad_(), down.requires_grad_())
-    plan = build_moe_plan(x.device, save_preactivation=DType.MXFP8)
-
+    plan = build_moe_plan(x.device, forward_dtype=DType.MXFP8 if mxfp8 else DType.BF16)
+    key = RoundingKey(33, x.device)
+    grad_keys = MoEGradKeys(gate_up=key.site("gate"), down=key.site("down"))
     if mxfp8:
-        key = RoundingKey(33, x.device)
-        gate = MXFP8TrainingWeight(gate, grad_key=key.site("gate"))
-        down = MXFP8TrainingWeight(down, grad_key=key.site("down"))
+        gate.grad_dtype = down.grad_dtype = torch.float32
 
     # Execute the same projections with explicit dispatch and a separate mix.
     keys, order = ids.flatten().sort(stable=True)
@@ -203,10 +202,18 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         lora=lora,
         shared_reduced=dispatch(_project_source(x, lora)) if lora else None,
         save_preactivation=plan.save_preactivation,
+        forward_dtype=plan.forward_dtype,
+        grad_keys=grad_keys if mxfp8 else MoEGradKeys(),
     )
     reference = CombineRows.apply(rows, order, inverse, scores)
     leaves = (x, scores, *trainable)
     expected = torch.autograd.grad(reference, leaves, dy)
+    if mxfp8:
+        # Sharding can leave only one projection eligible for packed storage.
+        down = BlockScaledTensor.quantize(
+            down.detach(), DType.MXFP8, block_shape=(32, 32)
+        ).requires_grad_()
+        leaves = x, scores, gate, down
 
     def check_saved(tensor: torch.Tensor) -> torch.Tensor:
         # Neither the expanded input nor the unweighted output should survive
@@ -219,7 +226,10 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         return tensor.detach()
 
     with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda x: x):
-        actual = run_moe(plan, x, ids, scores, gate, down, lora=lora)
+        # Supplying rounding keys must leave BF16 projections unchanged.
+        actual = run_moe(
+            plan, x, ids, scores, gate, down, lora=lora, grad_keys=grad_keys
+        )
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     torch.testing.assert_close(
         torch.autograd.grad(actual, leaves, dy), expected, rtol=0, atol=0

@@ -136,12 +136,10 @@ def test_gpt_oss_model_forward_backward(rank: int) -> None:
     expected_backend = (
         "cute" if torch.cuda.get_device_capability()[0] == 10 else "torch"
     )
-    assert (
-        routed.expert_precision(pretrained=False)["projection_backend"]
-        == expected_backend
-    )
     assert all(
-        bank.moe_plan is not None and bank.moe_plan.save_preactivation == DType.MXFP8
+        bank.moe_plan is not None
+        and bank.moe_plan.backend == expected_backend
+        and bank.moe_plan.save_preactivation == DType.MXFP8
         for bank in routed.expert_banks()
     )
     base.checkpointing = ActivationCheckpointing.LAYER
@@ -193,7 +191,7 @@ def test_lazy_peer_workspace_preserves_activation_replay_on_growth() -> None:
     for call in build_plan.call_args_list:
         assert call.kwargs["group"] is group
         assert call.kwargs["backend"] == "auto"
-        assert call.kwargs["peer"].compute == DType.BF16
+        assert call.kwargs["forward_dtype"] == DType.BF16
     first.close.assert_called_once()
     assert all(layer.mlp.experts.moe_plan is second for layer in model.backbone.layers)
     model.close_expert_parallel()

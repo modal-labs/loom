@@ -73,7 +73,9 @@ class TrainingState:
                 offload = isinstance(shadow, Optimizer) and param in shadow.offloaded
                 master = isinstance(shadow, Optimizer) and shadow.needs_master(param)
                 host_master = offload and shadow.offload_master
+                preserved_master = None
                 if isinstance(shadow, Optimizer):
+                    preserved_master = shadow.preserved_masters.get(param)
                     param = shadow.state_parameter(param)
                 device = (
                     "cpu"
@@ -85,6 +87,7 @@ class TrainingState:
                         param,
                         group,
                         master=master,
+                        preserved_master=preserved_master,
                         staging=device,
                         offload_optimizer_state=offload,
                         moment_dtype=getattr(shadow, "moment_dtype", None),
@@ -180,7 +183,9 @@ class TrainingState:
                 continue
             owner = value
             weight = value
-            if isinstance(self.optimizer, Optimizer) and name in moments:
+            if isinstance(self.optimizer, Optimizer) and (
+                name in moments or value in self.optimizer.preserved_masters
+            ):
                 owner = self.optimizer.state_parameter(value)
                 if full and self.optimizer.needs_master(value):
                     weight = owner
@@ -194,7 +199,9 @@ class TrainingState:
                 }
         return weights, {**optimizer, "state": moments}
 
-    def _masters(self) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None]]:
+    def _masters(
+        self,
+    ) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None, torch.Tensor | None]]:
         opt = self.optimizer
         if not isinstance(opt, Optimizer) or not full_fine_tuning(self.model):
             return
@@ -202,7 +209,7 @@ class TrainingState:
         shards = opt.shards or {}
         for name, param in self.model.named_parameters():
             if param in trained and param.requires_grad and opt.needs_master(param):
-                yield name, param, shards.get(param)
+                yield name, param, shards.get(param), opt.preserved_masters.get(param)
 
     def _aliases(self) -> Iterator[tuple[str, str]]:
         if full_fine_tuning(self.model):
@@ -224,10 +231,10 @@ class TrainingState:
         # even before the first update or when a rank has unused parameters.
         opt = self._optimizer_template(moments=True)
         masters = {}
-        for name, param, shard in self._masters():
+        for name, param, shard, preserved in self._masters():
             master = opt.state[param].pop("master")
-            if not self.optimizer.state.get(param):
-                # Before the first update the compute weight is authoritative.
+            if preserved is None and not self.optimizer.state.get(param):
+                # Before the first update a dense compute weight is authoritative.
                 local(master).copy_(
                     shard.view(param.detach()) if shard else local(param.detach())
                 )
@@ -238,7 +245,13 @@ class TrainingState:
 
     def model_state_dict(self) -> dict:
         """DCP destination for a weights-only load, with no Adam allocations."""
-        return self._checkpoint(get_model_state_dict(self.model), None)
+        weights = get_model_state_dict(self.model)
+        if isinstance(self.optimizer, Optimizer) and self.optimizer.preserved_masters:
+            self.optimizer.synchronize_offload()
+            for name, _, _, preserved in self._masters():
+                if preserved is not None:
+                    weights[name] = preserved
+        return self._checkpoint(weights, None)
 
     def _checkpoint(self, model_state: dict, optimizer_state: dict | None) -> dict:
         for alias, _ in self._aliases():
@@ -294,8 +307,7 @@ class TrainingState:
         )
         # DCP finished the writer's reads before handing us the state dict.
         model_state.update(self._shared_readers())
-        if "optimizer" in state_dict:
-            self._restore_adam(model_state, saved)
+        self._restore_adam(model_state, saved if "optimizer" in state_dict else None)
         for alias, name in self._aliases():
             model_state[alias] = model_state[name]
         set_model_state_dict(self.model, model_state)
@@ -308,22 +320,26 @@ class TrainingState:
             graphs.close()
             _warmup_moe_graphs(model)
 
-    def _restore_adam(self, model: dict, saved: dict) -> None:
+    def _restore_adam(self, model: dict, saved: dict | None) -> None:
         # A step of -1 marks a parameter that has never had a gradient.
         active = {
             name: entry.copy()
-            for name, entry in saved["state"].items()
+            for name, entry in (saved["state"] if saved is not None else {}).items()
             if entry["step"].item() != -1
         }
 
         # DCP loaded the exact master into its destination shard. Recreate
         # compute replicas using the same cast and gather as an AdamW update.
         replicas = {}
-        for name, param, shard in self._masters():
+        for name, param, shard, preserved in self._masters():
             weight = param.detach()
             master = model[name]
             if name in active:
                 active[name]["master"] = master
+            elif preserved is not None:
+                local(preserved).copy_(local(master))
+            elif saved is None:
+                continue
             if shard:
                 replicas[weight] = shard
             target = shard.view(weight) if shard else local(weight)
@@ -333,6 +349,8 @@ class TrainingState:
             assert group is not None
             gather_weights(params, replicas, group)
 
+        if saved is None:
+            return
         opt = self._optimizer_template(moments=False)
         set_optimizer_state_dict(
             self.model,
