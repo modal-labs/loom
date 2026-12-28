@@ -82,7 +82,7 @@ def test_dcp_offloaded_moments_and_shared_table_single_writer(tmp_path: Path) ->
 
 @pytest.mark.parametrize("optimizer", [torch.optim.AdamW, AdamW])
 def test_snapshot_does_not_advance_fresh_optimizer(
-    optimizer: type[torch.optim.AdamW],
+    optimizer: type[torch.optim.AdamW | AdamW],
 ) -> None:
     model = torch.nn.Linear(2, 2)
     opt = optimizer(model.parameters())
@@ -114,18 +114,17 @@ def test_dcp_restores_weights_adamw_and_next_update(
     torch.manual_seed(88)
     batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]), sr_seed=19)]
 
-    def new_state() -> TrainingState:
+    def new_state(optimizer: type[torch.optim.AdamW | AdamW]) -> TrainingState:
         model = build_test_gpt_oss(lora_rank=lora_rank)
-        opt = torch.optim.AdamW(
-            (p for p in model.parameters() if p.requires_grad), lr=0.01
-        )
+        opt = optimizer((p for p in model.parameters() if p.requires_grad), lr=0.01)
         return TrainingState(model, opt)
 
-    original = new_state()
+    original = new_state(torch.optim.AdamW)
     train_step(original.model, original.optimizer, batch)
     original.step += 1
     dcp.save({"train": original}, checkpoint_id=tmp_path)
-    restored = new_state()
+    # LoRA checkpoints from before the switch to Loom AdamW must still resume.
+    restored = new_state(AdamW if lora_rank else torch.optim.AdamW)
     dcp.load({"train": restored}, checkpoint_id=tmp_path)
     assert original.step == restored.step == 1
     for state in (original, restored):

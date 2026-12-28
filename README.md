@@ -276,26 +276,7 @@ For full fine-tuning, `TrainingConfig(optimizer=MuonAdamWConfig())` or `--optimi
 
 ### Mixture of experts
 
-There is a shared MoE runner: [`build_moe_plan`](loom/layers/moe.py) selects [kernels](loom/kernels/moe/) and sets up reusable communication buffers. Pass weights to `run_moe` each time so FSDP can release them after forward.
-
-```python
-from loom.layers import build_moe_plan, run_moe
-
-plan = build_moe_plan(device, activation="swiglu")
-try:
-    output = run_moe(plan, states, expert_ids, scores, gate_up, down)
-    loss_fn(output).backward()
-finally:
-    plan.close()
-```
-
-Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. For EP, pass both `group` and `peer=MoEWorkspace(...)` to `build_moe_plan`. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
-
-For MXFP8 training, set `weight_format=DType.MXFP8` in `build_moe_plan` for either dense or packed weights. The activation format defaults to the weight format. For W4A8, set `weight_format=DType.MXFP4` and `activation_format=DType.MXFP8`.
-
-For stochastic gradient rounding in MXFP8 training, pass `grad_keys=MoEGradKeys(gate_up=gate_key, down=down_key)` to `run_moe`. Supply a distinct key for each projection that uses stochastic rounding. Omitted keys select nearest rounding.
-
-Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient GEMMs write directly to source GPUs. Trainable MXFP8 weights need a separate return step for FP32 weight gradients.
+Loom balances routed experts across GPUs and overlaps communication with computation. The [MoE API](loom/layers/moe.py) supports both local and expert-parallel execution.
 
 | Frozen expert format | Blackwell | Hopper |
 | --- | --- | --- |
