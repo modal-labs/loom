@@ -6,6 +6,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+import torch
+
+from loom.parallelism import Parallelism
 
 from .factory import PRESETS, build_model
 
@@ -34,6 +37,22 @@ def test_build_uses_the_registered_preset() -> None:
     assert isinstance(model, GptOss)
     assert len(model.decoder_layers()) == 1
     assert model.expert_banks()[0].total_experts == 4
+
+
+def test_custom_factory_uses_the_loom_model_protocol() -> None:
+    with pytest.raises(TypeError, match="must return a loom.models.Model"):
+        build_model("torch.nn:Identity", device="cpu")
+
+    model = build_model(
+        "loom._testing:build_test_gpt_oss",
+        device="meta",
+        dtype=torch.float32,
+        lora_rank=2,
+        num_adapters=2,
+        parallelism=Parallelism(num_gpus=2, cp=2),
+    )
+    assert model.lm_head.weight.is_meta and model.lm_head.weight.dtype == torch.float32
+    assert model.num_adapters == 2
 
 
 def test_directory_requires_a_pretrained_preset(tmp_path: Path) -> None:

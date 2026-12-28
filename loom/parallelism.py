@@ -6,7 +6,7 @@ import os
 import warnings
 from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
-from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     import torch.distributed as dist
@@ -50,13 +50,6 @@ class ContextLayout(StrEnum):
 
     CONTIGUOUS = "contiguous"
     ZIGZAG = "zigzag"
-
-
-@runtime_checkable
-class SupportsContextParallel(Protocol):
-    """Custom modules can opt in to receiving per-document zigzag shards."""
-
-    def configure_context_parallel(self) -> None: ...
 
 
 @dataclass(frozen=True)

@@ -175,7 +175,6 @@ class Model(nn.Module, ABC):
     pad_token_id = 0
     # Bound vocabulary projection memory independently of the local sequence length.
     default_head_chunk_size = DEFAULT_HEAD_CHUNK_SIZE
-    supports_chunked_sft = True
     lora_targets: tuple[str, ...] = ()
 
     def input_embedding(self) -> nn.Embedding | None:

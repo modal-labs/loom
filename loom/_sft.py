@@ -162,6 +162,7 @@ def train_step(
     Configure EP and FSDP before training_optimizer, which also registers replicas.
     """
     from .loss import _sft_objective
+    from .models.base import Model
 
     if len(microbatches) == 0:
         raise ValueError("a step requires at least one microbatch")
@@ -171,12 +172,14 @@ def train_step(
             "Loom reduces replica gradients itself. Give training_optimizer "
             "and train_step the model, not a DistributedDataParallel wrapper"
         )
+    if not isinstance(model, Model):
+        raise TypeError("train_step requires a loom.models.Model")
     device = microbatches[0].input_ids.device
     if any(batch.input_ids.device != device for batch in microbatches):
         raise ValueError("all microbatches must be on the same device")
     group = _training_group(model)
     if head_chunk_size is None:
-        head_chunk_size = getattr(model, "default_head_chunk_size", 0)
+        head_chunk_size = model.default_head_chunk_size
     if head_chunk_size < 0:
         raise ValueError("head_chunk_size must be nonnegative")
     world_size = dist.get_world_size(group) if group is not None else 1
@@ -189,12 +192,7 @@ def train_step(
             )
     microbatches, _ = _order_step_documents(model, microbatches, context_group)
     batches = [
-        prepare_microbatch(
-            batch,
-            context_group,
-            pad_token_id=getattr(model, "pad_token_id", 0),
-            model=model,
-        )
+        prepare_microbatch(batch, context_group, pad_token_id=model.pad_token_id)
         for batch in microbatches
     ]
     clock = _Clock(device)

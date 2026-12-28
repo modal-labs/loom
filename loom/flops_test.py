@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from collections.abc import Sequence
 
 import pytest
@@ -45,14 +44,8 @@ def test_gpt_oss_gqa_window_and_active_experts() -> None:
     )
 
 
-def test_custom_models_must_report_flops(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_trainer_requires_flop_count() -> None:
     model = torch.nn.Embedding(9, 9)
-    setattr(model, "vocab_size", 9)
-    monkeypatch.setattr(
-        sys.modules[__name__], "build_custom", lambda **kwargs: model, raising=False
-    )
-    with pytest.raises(TypeError, match="flop_count"):
-        build_model(f"{__name__}:build_custom", device="cpu")
     with pytest.raises(TypeError, match="flop_count"), Trainer(model, lr=1e-3):
         pass
     setattr(model, "flop_count", lambda batch: FlopCount(batch.tokens))

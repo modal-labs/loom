@@ -37,7 +37,7 @@ from .engine import (
 from .hardware import host_fingerprint, resolve_peak
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .kernels.rounding import microstep_seed
-from .models import MODEL_NAMES, PRESETS, Model, build_model
+from .models import MODEL_NAMES, PRESETS, build_model
 from .models.gpt_oss.checkpoint import GptOssPreset
 from .models.inkling2.checkpoint import Inkling2Preset
 from .models.qwen3.checkpoint import Qwen3Preset
@@ -68,16 +68,12 @@ DEFAULT_MICROBATCHES = 4
 DEFAULT_LORA_LR = 1e-4
 
 
-def _supports_packing(args: argparse.Namespace) -> bool:
-    return args.model in PRESETS or args.cp > 1
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--model",
         required=True,
-        help=f"{', '.join(MODEL_NAMES)}, or package.module:factory",
+        help=f"{', '.join(MODEL_NAMES)}, or package.module:factory returning a loom.models.Model",
     )
     parser.add_argument(
         "--weights",
@@ -223,13 +219,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--peak-tflops must be positive and finite")
     if args.pack_tokens is not None and (
         args.pack_tokens < 2
-        or not _supports_packing(args)
         or not args.token_file
         or args.microbatch_size != 1
         or args.microbatches is not None
     ):
         parser.error(
-            "--microbatch-tokens requires a cap >= 2, packed attention, a ragged --token-file; omit --microbatches and use --microbatch-size 1"
+            "--microbatch-tokens requires a cap >= 2 and a ragged --token-file. Omit --microbatches and use --microbatch-size 1"
         )
     if args.activation_checkpointing is not None and preset is None:
         parser.error("decoder checkpointing requires a preset")
@@ -295,7 +290,7 @@ def parse_args() -> argparse.Namespace:
     args.seq_len = lengths
     if args.model not in MODEL_NAMES and ":" not in args.model:
         parser.error(
-            f"unknown model {args.model!r}. Select a preset or package.module:factory"
+            f"unknown model {args.model!r}. Select a preset or package.module:factory returning a loom.models.Model"
         )
     return args
 
@@ -452,7 +447,6 @@ def _benchmark(
                 and (microbatches is None or args.global_batch_tokens is not None)
                 and args.microbatch_size == 1
                 and not args.pad_to_longest
-                and _supports_packing(args)
             ):
                 args.pack_tokens = DEFAULT_MICROBATCH_TOKENS
             if args.pack_tokens is not None and args.global_batch_tokens is None:
@@ -587,8 +581,8 @@ def _benchmark(
             )
             widths = None
     real_lengths = [length for microbatch in layout for length in microbatch]
-    pad_token_id = getattr(model, "pad_token_id", 0)
-    vocab_size: int = getattr(model, "vocab_size")
+    pad_token_id = model.pad_token_id
+    vocab_size = model.vocab_size
     if rows is not None:
         batches = file_microbatches(
             rows,
@@ -777,11 +771,7 @@ def _benchmark(
     real_tokens = sum(r["real_input_tokens_per_step"] for r in ranks)
     steps, averages = summarize(ranks, real_tokens, world_size)
     preset = PRESETS.get(args.model)
-    precision = (
-        model.precision_metrics(config, pretrained=args.weights == "pretrained")
-        if isinstance(model, Model)
-        else {}
-    )
+    precision = model.precision_metrics(config, pretrained=args.weights == "pretrained")
     report = {
         "model": args.model,
         "data": data,
@@ -800,9 +790,9 @@ def _benchmark(
         "lora_adapters": [
             asdict(config) if config else None for config in model.lora_adapters
         ]
-        if isinstance(model, Model) and model.lora_adapters
+        if model.lora_adapters
         else args.lora_adapters,
-        "lora_targets": list(getattr(model, "lora_targets")) if args.lora_rank else [],
+        "lora_targets": list(model.lora_targets) if args.lora_rank else [],
         "head_chunk_size": args.head_chunk_size,
         "cp_layout": ContextLayout.ZIGZAG if cp > 1 else None,
         "expert_weights": None,

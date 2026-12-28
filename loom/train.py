@@ -43,7 +43,7 @@ from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .optimizer import AdamWConfig, Optimizer, OptimizerConfig
 from .optimizer._config import validate_offload_fraction
-from .parallelism import ExpertParallel, Parallelism, SupportsContextParallel
+from .parallelism import ExpertParallel, Parallelism
 
 if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
@@ -169,13 +169,6 @@ def prepare_model(
         raise ValueError(
             "model must implement configure_training() for these execution settings"
         )
-    if layout.cp > 1:
-        from .models.base import Model
-
-        if isinstance(model, SupportsContextParallel):
-            model.configure_context_parallel()
-        elif not isinstance(model, Model):
-            raise ValueError("model does not support context parallelism")
 
     tokens = config.microbatch_tokens
     if layout.ep > 1 and tokens is None and expert_parallel is None:
@@ -483,7 +476,6 @@ class Trainer:
             batch,
             cp,
             pad_token_id=getattr(module, "pad_token_id", 0),
-            model=module,
             order=order if batch is not microbatch else None,
         )
         _validate_inputs(

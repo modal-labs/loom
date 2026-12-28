@@ -72,9 +72,6 @@ def test_invalid_targets_and_losses() -> None:
                 batch,
                 chunk_loss_fn=lambda c: (c.logprobs.sum(), {"x": c.logits.mean()}),
             )
-        model.supports_chunked_sft = False
-        with pytest.raises(ValueError, match="head_chunk_size=0"):
-            trainer.forward(batch, chunk_loss_fn=lambda c: c.logprobs.sum())
 
 
 @pytest.mark.gpu(sm_min=90)

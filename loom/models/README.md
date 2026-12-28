@@ -5,6 +5,14 @@ defaults to `gpt-oss-20b`. Context is the preset's maximum sequence length in to
 See [LoRA performance](#lora-performance) for measured GPU configurations.
 LoRA adapts attention, MLP / experts and the output head by default.
 
+To load a model from another package, use `build_model("mypackage.model:build")`
+or `python -m loom.bench --model mypackage.model:build`. The factory receives
+`device` and `dtype` as keywords, plus `weights="pretrained"` when requested.
+It must return an instance of [`loom.models.Model`](base.py). In your subclass,
+set `vocab_size` and `lm_head` and implement `flop_count(batch)` and
+`_forward_hidden(input_ids, layout, images)`. The [`TokenLayout`](../layers/context.py)
+supplies document boundaries, positions and the local context-parallel shard.
+
 To use a local snapshot, call `build_model("qwen3.5-4b", weights="pretrained", directory="/models/qwen3.5-4b")`.
 Supply the files for the matching preset. Loom reads them locally and records
 the directory as the adapter's base model. Omit `directory` to use the pinned

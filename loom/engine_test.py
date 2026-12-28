@@ -20,23 +20,37 @@ from loom.engine import (
     _deterministic_training,
     prepare_microbatch,
 )
+from loom.flops import FlopBatch, FlopCount
 from loom.kernels.attention._testing import reference_attention
-from loom.layers.head import chunked_target_logprobs
+from loom.layers.context import TokenLayout
+from loom.models.base import Model
+from loom.multimodal import ImageBatch
 from loom.optimizer import AdamW
 from loom.train import Trainer, TrainingConfig, temporary_update
 
 
-class TokenClassifier(nn.Module):
+class TokenClassifier(Model):
+    vocab_size = 17
+    lm_head: nn.Linear
+
     def __init__(self) -> None:
         super().__init__()
-        self.embedding = nn.Embedding(17, 5)
-        self.head = nn.Linear(5, 17)
+        self.embedding = nn.Embedding(self.vocab_size, 5)
+        self.lm_head = nn.Linear(5, self.vocab_size)
 
-    def forward(self, ids: Tensor, *, head_chunk_size: int = 0) -> Tensor:
-        hidden = self.embedding(ids)
-        if head_chunk_size:
-            return chunked_target_logprobs(hidden, self.head, ids, head_chunk_size)
-        return self.head(hidden)
+    def _forward_hidden(
+        self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
+    ) -> Tensor:
+        return self.embedding(input_ids)
+
+    def flop_count(self, batch: FlopBatch) -> FlopCount:
+        return batch.gemm(
+            batch.tokens,
+            self.embedding.embedding_dim,
+            self.vocab_size,
+            input_grad=True,
+            weight_grad=True,
+        )
 
 
 def test_packed_loss_excludes_padding_and_document_boundaries() -> None:
@@ -236,11 +250,13 @@ def test_packed_candidates_restore_adapter_order(slots: tuple[int, int]) -> None
     torch.testing.assert_close(result.loss, -(solo * weights)[valid].sum())
 
 
-def test_sft_defaults_to_logits_for_plain_modules() -> None:
+def test_microbatch_execution_requires_a_loom_model() -> None:
     model = nn.Embedding(8, 8)
     batch = Microbatch(torch.arange(8)[None])
-    result = train_step(model, torch.optim.SGD(model.parameters()), [batch])
-    assert result.target_tokens == 7
+    with pytest.raises(TypeError, match="Model"):
+        Trainer._from_prepared(model, None).forward(batch)
+    with pytest.raises(TypeError, match="Model"):
+        train_step(model, torch.optim.SGD(model.parameters()), [batch])
 
 
 @pytest.mark.parametrize("chunk", [0, 3])
@@ -303,7 +319,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     previous_mode = torch.get_deterministic_debug_mode()
     previous_fill = _deterministic.fill_uninitialized_memory
     torch.manual_seed(10)
-    model = nn.Embedding(8, 8)
+    model = TokenClassifier()
     reference = deepcopy(model)
     optimizer = AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)

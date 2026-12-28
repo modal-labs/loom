@@ -8,13 +8,11 @@ from inspect import signature
 from pathlib import Path
 
 import torch
-from torch import nn
 
-from ..flops import require_flop_count
 from ..layers import attach_lora
 from ..layers.lora_config import LoRAConfig
 from ..numerics import DType
-from ..parallelism import Parallelism, SupportsContextParallel
+from ..parallelism import Parallelism
 from .base import BuildOptions, Model, ModelPreset
 from .deepseek_v41.checkpoint import PRESETS as _deepseek_v41
 from .ergo.checkpoint import PRESETS as _ergo
@@ -48,7 +46,7 @@ MODEL_NAMES = tuple(PRESETS)
 
 def _custom_model(
     spec: str, device: torch.device, dtype: torch.dtype, weights: str
-) -> nn.Module:
+) -> Model:
     module_name, factory_name = spec.split(":", 1)
     if not module_name or not factory_name.isidentifier():
         raise ValueError(
@@ -67,12 +65,11 @@ def _custom_model(
                 f"{spec} must accept a weights keyword to load pretrained weights"
             ) from error
     model = factory(**kwargs)
-    if not isinstance(model, nn.Module):
-        raise TypeError(f"{spec} must return a torch.nn.Module")
+    if not isinstance(model, Model):
+        raise TypeError(f"{spec} must return a loom.models.Model")
     vocab_size = getattr(model, "vocab_size", None)
     if not isinstance(vocab_size, int) or vocab_size < 1:
         raise ValueError(f"{spec} must expose a positive integer vocab_size")
-    require_flop_count(model)
     return model
 
 
@@ -89,7 +86,7 @@ def build_model(
     weights: str = "random",
     directory: str | Path | None = None,
     parallelism: Parallelism | None = None,
-) -> nn.Module:
+) -> Model:
     """Build a preset or 'module:factory'. A factory receives device and dtype keywords.
 
     A positive lora_rank creates identical adapters on all preset targets.
@@ -102,13 +99,10 @@ def build_model(
     For a pretrained preset, pass directory to load a local snapshot of the
     checkpoint. Without it, Loom downloads the preset's pinned revision.
 
-    A factory returns a PyTorch module with a positive int vocab_size and forward(ids)
-    producing [batch, sequence, vocab] logits. It must implement flop_count(batch)
-    for MFU reporting. It can expose lora_targets to opt in
-    to Loom's linear adapters. Only pretrained loads receive a weights keyword.
-    Parallelism describes the intended trainer layout. Custom CP models implement
-    configure_context_parallel() and accept a per-document zigzag context_parallel
-    shard in forward.
+    A factory must return a loom.models.Model with a positive integer vocab_size.
+    Implement _forward_hidden(input_ids, layout, images) and flop_count(batch).
+    The layout describes packed documents and any context-parallel shard.
+    Only pretrained loads receive a weights keyword.
     """
     preset = PRESETS.get(name)
     configs = ()
@@ -190,20 +184,9 @@ def build_model(
         raise ValueError(
             f"Unknown model {name!r}. Use module:factory or a preset from {MODEL_NAMES}"
         )
-    if num_adapters > 1 and not isinstance(model, Model):
-        if "adapter_slots" not in signature(model.forward).parameters:
-            raise ValueError(
-                "custom multi-adapter models must accept adapter_slots in forward "
-                "and route their LoRA layers, or inherit from loom.models.Model"
-            )
-    if parallelism is not None and parallelism.cp > 1:
-        if not isinstance(model, (Model, SupportsContextParallel)):
-            raise ValueError(f"Model {name} does not support context parallelism")
     if lora_rank:
         attach = getattr(model, "attach_adapters", None)
         if max_lora_config is not None:
-            if not isinstance(model, Model):
-                raise ValueError("Dynamic adapters require a loom.models.Model")
             configs = (max_lora_config,) * num_adapters
         if attach is not None:
             attach(configs or (LoRAConfig(lora_rank),) * num_adapters)
@@ -216,7 +199,6 @@ def build_model(
         if max_lora_config is not None:
             from ..adapters import set_adapter_layout
 
-            assert isinstance(model, Model)
             model.max_lora_config = max_lora_config
             model.max_lora_rank = max_lora_config.rank
             set_adapter_layout(model, (None,) * num_adapters)

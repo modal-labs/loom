@@ -65,8 +65,6 @@ def train(args: argparse.Namespace, layout: Parallelism, device: torch.device) -
         parallelism=layout,
         weights="pretrained",
     )
-    if not isinstance(model, Model):
-        raise ValueError("This SFT example requires a loom.models.Model")
     if args.context_length > model.max_seq_len:
         raise ValueError(f"{args.model} supports contexts up to {model.max_seq_len}")
     config = TrainingConfig(

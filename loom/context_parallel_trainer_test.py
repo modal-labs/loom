@@ -3,7 +3,6 @@ from __future__ import annotations
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
-from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -19,7 +18,6 @@ from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
 from loom.engine import (
     Microbatch,
     PackedDocuments,
-    _forward_batch,
     context_token_counts,
     prepare_microbatch,
 )
@@ -286,18 +284,6 @@ def _check_padded_rows(group: dist.ProcessGroup, rank: int) -> None:
     assert torch.equal(
         layout.documents.position_ids, single["layout"].documents.position_ids
     )
-
-    # Custom chunked heads see rectangular rows, including masked targets.
-    factory = Mock(spec=nn.Module, lora_adapters=_ADAPTERS)
-    for count in (1, 2):
-        inputs = torch.arange(5 * count).view(count, 5)
-        prepared = prepare_microbatch(Microbatch(inputs), group, model=factory)
-        _forward_batch(factory, prepared, head_chunk_size=4)
-        kwargs = factory.call_args.kwargs
-        offsets = [1, 2, 4, 4] if rank == 0 else [3, 4, 4, 4]
-        assert torch.equal(kwargs["target_ids"], inputs[:, offsets])
-        docs = kwargs["context_parallel"].packed
-        assert (docs.real_lengths if docs else None) == ((5,) if count == 1 else None)
 
     batch = Microbatch(
         ids, valid, PackedDocuments.from_lengths((4, 5), "cpu"), torch.tensor([0, 1])

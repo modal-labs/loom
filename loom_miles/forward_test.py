@@ -12,10 +12,11 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from loom._testing import build_test_gpt_oss, run_cpu_workers
-from loom.engine import _FactoryShard
 from loom.kernels.attention._testing import reference_attention
+from loom.layers.adapter_routing import current_adapter_routing
 from loom.layers.context import TokenLayout
 from loom.models.gpt_oss.model import GptOss
+from loom.multimodal import ImageBatch
 from loom.optimizer import AdamW
 from loom.parallelism import ContextLayout
 from loom.train import (
@@ -225,50 +226,51 @@ def _check_contiguous_cp(rank: int, init: str) -> None:
         # Contiguous ownership splits each physical document in half.
         owners = torch.tensor([0] * 4 + [1] * 4 + [0] * 6 + [1] * 6 + [0] * 2 + [1] * 2)
 
-        class Probe(nn.Module):
-            num_adapters = 3
-            lora_adapters = (object(), None, object())
+        policy = _policy(3)
+        trainer = _trainer(policy, group)
+        inputs = miles_microbatch(policy, batch, cp=2)
+        hidden = (
+            tokens.float()
+            .unsqueeze(-1)
+            .expand(-1, -1, policy.vocab_size)
+            .clone()
+            .requires_grad_()
+        )
 
-            def __init__(self) -> None:
-                super().__init__()
-                self.scale = nn.Parameter(torch.ones(()), requires_grad=False)
+        def probe(
+            ids: Tensor, layout: TokenLayout, images: ImageBatch | None
+        ) -> Tensor:
+            routing = current_adapter_routing()
+            assert routing is not None
+            assert routing.slots.tolist() == [0] * 4 + [2] * 8
+            assert layout.documents.real_lengths == (5, 10, 0)
+            assert (
+                layout.cp is not None
+                and layout.cp.sequence_layout is ContextLayout.ZIGZAG
+            )
+            torch.testing.assert_close(ids, tokens)
+            torch.testing.assert_close(layout.position_ids, positions[columns])
+            layout = layout.contiguous()
+            rows = layout.to_contiguous(columns)
+            expected = (owners == rank).nonzero().flatten()
+            torch.testing.assert_close(rows[0], expected)
+            torch.testing.assert_close(layout.position_ids, positions[rows])
+            return layout.restore(layout.to_contiguous(hidden) + rank)
 
-            def forward(
-                self,
-                ids: Tensor,
-                *,
-                context_parallel: _FactoryShard,
-                adapter_slots: Tensor,
-            ) -> Tensor:
-                assert adapter_slots.flatten().tolist() == [0] * 4 + [2] * 8
-                cp = context_parallel
-                assert cp.packed is not None and cp.packed.real_lengths == (5, 10, 0)
-                assert cp.sequence_layout is ContextLayout.ZIGZAG
-                torch.testing.assert_close(ids, tokens)
-                torch.testing.assert_close(cp.position_ids, positions[columns])
-                self.hidden = (ids.unsqueeze(-1) * self.scale).requires_grad_()
-                layout = TokenLayout(cp.packed, cp).contiguous()
-                assert layout.cp is not None
-                rows = layout.to_contiguous(columns)
-                expected = (owners == rank).nonzero().flatten()
-                torch.testing.assert_close(rows[0], expected)
-                torch.testing.assert_close(layout.position_ids, positions[rows])
-                ordered = layout.to_contiguous(self.hidden)
-                return layout.restore(ordered + rank)
-
-        model = Probe()
-        inputs = miles_microbatch(model, batch, cp=2)
-        with miles_logits(_trainer(model, group), inputs) as output:
+        with (
+            patch.object(policy, "_forward_hidden", probe),
+            patch.object(policy, "lm_head", nn.Identity()),
+            miles_logits(trainer, inputs) as output,
+        ):
             output.backward(output.detach())
         torch.testing.assert_close(output[..., 0], tokens.float() + owners[columns])
-        torch.testing.assert_close(model.hidden.grad, output)
+        torch.testing.assert_close(hidden.grad, output)
 
         # Each rank sees four rows from slot 0 and six from slot 2, plus the
         # masked tail. Replay the checkpointed decoder after the forward exits.
-        policy = _policy(3)
         reference = deepcopy(policy)
         policy.checkpointing = ActivationCheckpointing.LAYER
-        with miles_logits(_trainer(policy, group), inputs) as actual:
+        with miles_logits(trainer, inputs) as actual:
             actual[keep].square().sum().backward()
         expected = torch.cat(_independent(reference, docs, (0, 2)))
         selected = tokens[keep]

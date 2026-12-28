@@ -102,45 +102,35 @@ def _run_head(
 ) -> tuple[Tensor, Tensor]:
     """Return the loss for backward and the original sum for reporting."""
     scale = objective.scale
-    if chunk_size and getattr(model, "supports_chunked_sft", False):
+    if chunk_size:
         loss = _forward_batch(model, batch, chunk_size, objective)
         if loss.ndim:
             raise ValueError("A model accepting head_loss must return a scalar")
         return loss, loss.detach() if scale == 1 else loss.detach() / scale
 
-    # Plain modules can provide full logits or their own chunked scores.
-    if chunk_size and objective.needs_logits:
-        raise ValueError("This model requires head_chunk_size=0 for chunk_loss_fn")
-    output = _forward_batch(model, batch, chunk_size)
+    output = _forward_batch(model, batch, 0)
     targets = batch["target_ids"]
-    if chunk_size:
-        if output.shape != targets.shape:
-            raise ValueError("chunked model must return one log probability per target")
-        values = output.flatten(0, 1)
-    else:
-        if output.ndim != 3 or output.shape[:2] != batch["input_ids"].shape:
-            raise ValueError("model must return logits [B, S, vocab]")
-        values = output[:, : targets.size(1)].flatten(0, 1).float()
-        if not objective.needs_logits:
-            values = selected_logprobs(values, targets.flatten(0, 1))
+    if output.ndim != 3 or output.shape[:2] != batch["input_ids"].shape:
+        raise ValueError("model must return logits [B, S, vocab]")
+    values = output[:, : targets.size(1)].flatten(0, 1).float()
+    if not objective.needs_logits:
+        values = selected_logprobs(values, targets.flatten(0, 1))
     total = objective.fn(values, 0)
     return total * scale, total.detach()
 
 
-def _cross_entropy(scores: Tensor, mask: Tensor | None) -> Tensor:
-    return -(scores if mask is None else scores.masked_fill(~mask, 0)).sum()
+def _cross_entropy(scores: Tensor, mask: Tensor) -> Tensor:
+    return -scores.masked_fill(~mask, 0).sum()
 
 
 def _sft_objective(
     model: nn.Module, batch: dict, chunk_size: int, scale: float
 ) -> tuple[Tensor, Tensor]:
     """Standalone training only needs a scalar and its unnormalized value."""
-    valid = batch["target_mask"]
-    mask = valid.flatten(0, 1) if valid is not None else None
+    mask = batch["target_mask"].flatten(0, 1)
 
     def objective(scores: Tensor, start: int) -> Tensor:
-        active = mask[start : start + scores.size(0)] if mask is not None else None
-        return _cross_entropy(scores, active)
+        return _cross_entropy(scores, mask[start : start + scores.size(0)])
 
     return _run_head(model, batch, chunk_size, _HeadLoss(objective, scale=scale))
 
@@ -152,29 +142,22 @@ def microbatch_loss(
     targets = batch["target_ids"]
     scores = targets.new_empty(targets.shape, dtype=torch.float32)
     metrics: dict[str, Tensor] = {}
-    valid = batch["target_mask"]
-    mask = valid.flatten(0, 1) if valid is not None else None
+    mask = batch["target_mask"].flatten(0, 1)
     if fn is not None:
         rows = batch["row_indices"]
         if rows is None:
             ids = batch["input_ids"]
             rows = torch.arange(ids.numel(), device=ids.device).view_as(ids)
         rows = rows[:, : targets.size(1)].flatten()
-        labels = targets.flatten(0, 1)
-        if batch["score_mask"] is not None:
-            labels = labels.masked_fill(
-                ~batch["score_mask"].flatten(0, 1), IGNORE_INDEX
-            )
+        labels = targets.masked_fill(~batch["score_mask"], IGNORE_INDEX).flatten(0, 1)
 
     def objective(values: Tensor, start: int) -> Tensor:
         section = slice(start, start + values.size(0))
         selected = values if fn is None else selected_logprobs(values, labels[section])
         scores.flatten(0, 1)[section].copy_(selected.detach())
-        active = mask[section] if mask is not None else None
+        active = mask[section]
         if fn is None:
             return _cross_entropy(selected, active)
-        if active is None:
-            active = torch.ones_like(selected, dtype=torch.bool)
         result = fn(LossChunk(values, selected, labels[section], active, rows[section]))
         loss, log = result if isinstance(result, tuple) else (result, {})
         if not isinstance(loss, Tensor) or loss.ndim:
@@ -206,7 +189,7 @@ def microbatch_loss(
     loss, _ = _run_head(
         model, batch, chunk_size, _HeadLoss(objective, needs_logits=fn is not None)
     )
-    if fn is None and batch["score_mask"] is not None:
+    if fn is None:
         scores.masked_fill_(~batch["score_mask"], 0)
     return loss, scores, metrics
 
