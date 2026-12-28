@@ -22,7 +22,7 @@ def _parameter_policies(
     bf16_a2a: bool | None = None,
 ) -> tuple[dict[str, ParameterNumerics], set[str]]:
     from .fsdp import local_parameters
-    from .models.mxfp8 import training_weights
+    from .models.mxfp8 import training_blocks
 
     if getattr(model, "loom_replicas", False) and torch.distributed.is_initialized():
         replicas = torch.distributed.get_world_size()
@@ -48,7 +48,7 @@ def _parameter_policies(
     compressed: set[str] = (
         getattr(model, "_compressed_gradients", set()) if bf16_a2a is None else set()
     )
-    mxfp8_weights = set(training_weights(model))
+    mxfp8_weights = training_blocks(model)
     for path, module in model.named_modules(remove_duplicate=False):
         prefix = f"{path}." if path else ""
         if isinstance(module, LoRALinear):

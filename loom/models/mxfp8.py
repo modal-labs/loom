@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -10,10 +9,11 @@ from torch import Tensor, nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, Shard
 
-from ..block_scaled_tensor import MXFP8Parameter
+from ..block_scaled_tensor import BlockScaledTensor
 from ..hardware import training_gpu_family
 from ..kernels.rounding import model_rounding_key
 from ..layers.linear import Linear
+from ..numerics import DType
 from ..optimizer.sharding import local
 from .base import Model
 
@@ -71,16 +71,17 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
     model.mxfp8_training = enabled
 
 
-def training_weights(model: nn.Module) -> Iterator[Tensor]:
-    """Iterate over the projections selected before sharding."""
+def training_blocks(model: nn.Module) -> dict[Tensor, tuple[int, int]]:
+    """Resolve the selected projections after FSDP has replaced parameters."""
     from .moe import ExpertBank
 
+    weights = []
     for module in model.modules():
         if isinstance(module, Linear) and module.mxfp8_training:
-            yield module.weight
+            weights.append(module.weight)
         elif isinstance(module, ExpertBank) and module.mxfp8_training:
-            yield module.gate_up_proj
-            yield module.down_proj
+            weights.extend(module.projection_weights())
+    return dict.fromkeys(weights, (32, 32))
 
 
 def _rank_major_gather(group: FSDPParamGroup) -> None:
@@ -94,7 +95,7 @@ def _rank_major_gather(group: FSDPParamGroup) -> None:
         p
         for p in group.fsdp_params
         if p.fsdp_placement.dim == 1
-        and isinstance(local(p.sharded_param), MXFP8Parameter)
+        and isinstance(local(p.sharded_param), BlockScaledTensor)
     ]
     if not rows:
         return
@@ -111,7 +112,7 @@ def _rank_major_gather(group: FSDPParamGroup) -> None:
     group._all_gather_output_fn = gather
 
 
-def _can_pack(p: Tensor, optimizer: AdamW) -> bool:
+def _can_pack(p: Tensor, block_shape: tuple[int, int], optimizer: AdamW) -> bool:
     # Only independent full tiles may be quantized on different ranks.
     if isinstance(p, DTensor):
         placement = p.placements[-1]
@@ -124,16 +125,21 @@ def _can_pack(p: Tensor, optimizer: AdamW) -> bool:
             return False
         shape[shard.dim] = shard.length
     return min(shape) > 0 and all(
-        size % block == 0
-        for size, block in zip(shape[-2:], MXFP8Parameter.tile_shape, strict=True)
+        size % block == 0 for size, block in zip(shape[-2:], block_shape, strict=True)
     )
 
 
 @torch.no_grad()
 def pack_training_weights(
-    model: nn.Module, weights: Iterable[Tensor], optimizer: AdamW
+    model: nn.Module,
+    blocks: dict[Tensor, tuple[int, int]],
+    optimizer: torch.optim.Optimizer,
 ) -> None:
     """Replace trainable compute leaves once the exact FP32 owners are known."""
+    from ..optimizer.adam import AdamW
+
+    if not isinstance(optimizer, AdamW):
+        raise TypeError("Packed MXFP8 training requires Loom AdamW or MuonAdamW")
     groups = [
         group
         for module in model.modules()
@@ -142,16 +148,18 @@ def pack_training_weights(
     ]
     handles = {fp.sharded_param: fp for group in groups for fp in group.fsdp_params}
 
-    for p in weights:
+    for p, shape in blocks.items():
         if (
             not p.requires_grad
             or p.dtype != torch.bfloat16
-            or not _can_pack(p, optimizer)
+            or not _can_pack(p, shape, optimizer)
         ):
             continue
         # Pack one leaf at a time so the full BF16 and packed models never coexist.
         optimizer.preserve_master(p)
-        packed = MXFP8Parameter.pack(local(p).detach())
+        packed = BlockScaledTensor.quantize(
+            local(p).detach(), DType.MXFP8, block_shape=shape
+        )
         if isinstance(p, DTensor):
             p._local_tensor = packed
             handles[p]._sharded_param_data = packed.view(-1)

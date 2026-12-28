@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from loom.block_scaled_tensor import MXFP8Parameter
+from loom.block_scaled_tensor import BlockScaledTensor
 from loom.numerics import DType
 
 from ...autograd import Function, FunctionCtx
@@ -39,7 +39,7 @@ def _weight_operand(
 ) -> BlockScaledOperand:
     # The same symmetric buffer receives dW, potentially in FP32.
     min_bytes = master.numel() * (master.grad_dtype or torch.float32).itemsize
-    if isinstance(master, MXFP8Parameter):
+    if isinstance(master, BlockScaledTensor):
         # Keep the codes in storage order. Only the scale layout changes for dX.
         codes = master.blocks
         scales = master.gemm_scales(transpose=transpose)

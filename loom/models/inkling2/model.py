@@ -92,14 +92,9 @@ class Inkling2(RoutedModel):
         super()._prepare_experts(peer)
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        banks = self.expert_banks()
         return {
-            "resident_dtype": tuple(dict.fromkeys(b.weight_format for b in banks)),
-            "forward_arithmetic": tuple(dict.fromkeys(b.forward_dtype for b in banks)),
-            "input_gradient_arithmetic": banks[0].backward_dtype,
-            "experts_per_rank": banks[0].num_experts,
+            **super().expert_precision(pretrained),
             "router_score_dtype": DType.FP32,
-            "expert_projection_weight_gradients": False,
         }
 
     def _forward_hidden(

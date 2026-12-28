@@ -97,10 +97,11 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
     assert batch_flop_count(model, [512, 514]) == dense_count
     assert sum(p.numel() for p in model.parameters()) == parameters
     logical = packed["logical_projection_elements"]
+    assert isinstance(logical, int)
     assert logical == dense["logical_projection_elements"]
     assert packed["resident_projection_bytes"] == logical * 17 // 32
     assert dense["resident_projection_bytes"] == logical * 2
-    assert packed["resident_format"] == "mxfp4_e2m1_e8m0"
+    assert packed["resident_dtype"] == "mxfp4"
     assert packed["forward_arithmetic"] == packed["input_gradient_arithmetic"] == "bf16"
     assert (
         packed["router_score_dtype"]
