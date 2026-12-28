@@ -4,11 +4,8 @@
 
 ### 0.4.2 (2026-12-28)
 
-This release makes important, foundational numerics improvements to full
-fine-tuning.
-
-- Loom now supports the [Muon optimizer](https://arxiv.org/abs/2505.16932)
-  with FSDP and optimizer state offload.
+- Loom now supports the [Muon optimizer](https://arxiv.org/abs/2505.16932),
+  including FSDP and optimizer state offload.
 - Full fine-tuning now accumulates gradients in FP32, consistent with LoRA.
   Previously, it used BF16 with stochastic rounding.
 - We replaced `mxfp8_a2a` with `bf16_a2a` for gradient reduction. Following
