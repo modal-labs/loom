@@ -133,11 +133,11 @@ All runs accumulate and reduce gradients in FP32.
 | GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | AdamW | 183.4 / 191.5 | 35.92% | 28,685 |
 | GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW | 251.9 / 262.8 | 28.24% | 15,654 |
 | GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW (BF16 moments) | 197.5 / 215.0 | 29.43% | 16,313 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | MuonAdamW | 198.0 / 215.1 | 25.98% | 14,401 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | MuonAdamW | 198.0 / 215.1 | 26.53% | 14,705 |
 
 AdamW uses FP32 moments by default. Use `--optimizer-moment-dtype bf16` for
 stochastically rounded BF16 moments or `--optimizer muon` for MuonAdamW with
-FP32 state.
+five Polar Express iterations and FP32 state.
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
