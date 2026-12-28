@@ -253,6 +253,30 @@ class Optimizer(torch.optim.Optimizer, ABC):
     ) -> Iterator[tuple[dist.ProcessGroup | None, list[Tensor]]]:
         return buckets(params, self.shards)
 
+    @torch.no_grad()
+    def initialize_device_state(self) -> None:
+        """Allocate resident state without advancing the optimizer or its RNG."""
+        for group in self.param_groups:
+            for p in group["params"]:
+                # Offloaded masters move to the host one bucket at a time.
+                if p.requires_grad and p not in self.offloaded:
+                    self._state_for(p, group)
+
+    def _state_for(self, p: Tensor, group: dict) -> dict[str, Tensor]:
+        if not self.state.get(p):
+            master = self.preserved_masters.get(p)
+            if master is not None and self.discard_after_step:
+                master = master.clone()
+            self.state[p] = optimizer_state(
+                self.state_parameter(p),
+                group,
+                master=self.needs_master(p),
+                preserved_master=master,
+                offload_optimizer_state=p in self.offloaded,
+                moment_dtype=self.moment_dtype,
+            )
+        return self.state[p]
+
     def _update(self, group: dict, params: list[Tensor]) -> list[tuple[Tensor, Tensor]]:
         copies: list[tuple[Tensor, Tensor]] = []
         device = params[0].device
@@ -288,19 +312,7 @@ class Optimizer(torch.optim.Optimizer, ABC):
             assert grad is not None
             if grad.is_sparse:
                 raise RuntimeError("Loom optimizers do not support sparse gradients")
-            if not self.state.get(p):
-                preserved_master = self.preserved_masters.get(p)
-                if preserved_master is not None and self.discard_after_step:
-                    preserved_master = preserved_master.clone()
-                self.state[p] = optimizer_state(
-                    self.state_parameter(p),
-                    group,
-                    master=self.needs_master(p),
-                    preserved_master=preserved_master,
-                    offload_optimizer_state=p in self.offloaded,
-                    moment_dtype=self.moment_dtype,
-                )
-            states.append(self.state[p])
+            states.append(self._state_for(p, group))
             shard = self.shards.get(p) if self.shards else None
             leaves.append(shard.view(p) if shard else local(p))
             grad = shard.view(grad) if shard else local(grad)

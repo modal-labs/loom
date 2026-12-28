@@ -648,7 +648,9 @@ def _benchmark(
         ]
 
     host = host_fingerprint()
-    # Benchmark warmup advances the optimizer so timed steps use steady-state buffers.
+    # Warm up forward and backward with the optimizer's persistent memory resident.
+    if args.lora_rank == 0:
+        optimizer.initialize_device_state()
     for step in range(args.warmup):
         sft_step(trainer, step_batches(step))
     if world_size > 1:

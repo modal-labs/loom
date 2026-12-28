@@ -180,6 +180,9 @@ def _worker(rank: int, store: str) -> None:
             )
             pairs = list(zip(model.parameters(), reference.parameters(), strict=True))
             assert all(isinstance(local(p), BlockScaledTensor) for p, _ in pairs)
+            opt.initialize_device_state()
+            for p, state in opt.state.items():
+                assert state["master"] is opt.preserved_masters[p]
             x = torch.randn(147, width, device=device, dtype=torch.bfloat16)
             offsets = [0, len(x)] if experts == 1 else [0, 43, len(x)]
             cu = torch.tensor(offsets, device=device, dtype=torch.int32)
