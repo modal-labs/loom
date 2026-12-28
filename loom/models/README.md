@@ -124,20 +124,15 @@ gradients on Blackwell. Hopper decodes each projection to BF16.
 ### GPT-OSS full fine-tuning
 
 Each step trains on 1,047,068 ShareGPT tokens with pretrained weights,
-`--lora-rank 0`, `--training-precision mxfp8`,
+`--lora-rank 0`, `--training-precision mxfp8`, `--optimizer-moment-dtype bf16`,
 `--activation-checkpointing layer_offload` and `--moe-cuda-graph-max-tokens 0`.
-All runs accumulate and reduce gradients in FP32.
+AdamW stores moments in BF16 with stochastic rounding. Master weights and
+gradients stay in FP32.
 
-| Model | GPUs | Parallelism | Batch / context | Optimizer | Peak HBM (GiB) | MFU | Tokens/s/GPU |
-| --- | --- | --- | ---: | --- | ---: | ---: | ---: |
-| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | AdamW (BF16 moments) | 144.4 / 151.9 | 36.34% | 29,015 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW (BF16 moments) | 197.5 / 215.0 | 29.88% | 16,565 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW (FP32 moments) | 251.9 / 262.8 | 28.58% | 15,844 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | MuonAdamW | 198.0 / 215.1 | 26.53% | 14,705 |
-
-Use `--optimizer-moment-dtype bf16` to store AdamW moments in BF16 with
-stochastic rounding. The default is FP32. Use `--optimizer muon` for
-MuonAdamW with five Polar Express iterations and FP32 state.
+| Model | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | 144.2 / 151.3 | 35.92% | 28,681 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | 197.5 / 209.5 | 31.37% | 17,391 |
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
@@ -202,11 +197,11 @@ Master weights and gradients use FP32.
 
 | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 8× B300 | CP1 FSDP8 | 32K / 32K | 209.3 / 218.2 | 19.34% | 20,579 |
-| 8× B300 | CP2 FSDP8 | 64K / 64K | 210.8 / 219.3 | 19.25% | 20,430 |
-| 8× B300 | CP4 FSDP8 | 136K / 63K | 220.9 / 230.3 | 18.61% | 19,766 |
-| 8× B300 | CP8 FSDP8 | 256K / 63K | 215.3 / 223.9 | 18.29% | 19,428 |
-| 8× B300 | CP8 FSDP8 | 256K / 256K | 219.4 / 229.0 | 16.13% | 16,905 |
+| 8× B300 | CP1 FSDP8 | 32K / 32K | 209.3 / 218.2 | 19.22% | 20,451 |
+| 8× B300 | CP2 FSDP8 | 64K / 64K | 210.8 / 219.3 | 19.15% | 20,322 |
+| 8× B300 | CP4 FSDP8 | 136K / 63K | 220.9 / 230.8 | 18.95% | 20,124 |
+| 8× B300 | CP8 FSDP8 | 256K / 63K | 215.3 / 223.9 | 18.26% | 19,400 |
+| 8× B300 | CP8 FSDP8 | 256K / 256K | 219.4 / 229.4 | 16.12% | 16,898 |
 
 The two 63K context runs pack ten documents of lengths
 `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that order.
@@ -324,18 +319,19 @@ discrete indices. Use a Flash token file with documents up to 32K tokens.
 LOOM_GPU=GB200:32 uv run modal run -m modal_bench::main \
     --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
     --lora-rank 0 --cp 8 --ep 32 --fsdp 32 --microbatch-tokens 32768 \
-    --activation-checkpointing layer --warmup 2 --steps 3
+    --optimizer-moment-dtype bf16 --activation-checkpointing layer \
+    --warmup 2 --steps 3
 
 LOOM_GPU=B300:16 uv run modal run -m modal_bench::main \
     --model glm-5.3-flash --weights pretrained --token-file glm-flash.npz \
     --lora-rank 0 --cp 8 --ep 8 --fsdp 8 --microbatch-tokens 32768 \
-    --activation-checkpointing layer --offload-optimizer-state 0.7 --warmup 2 --steps 3
+    --optimizer-moment-dtype bf16 --activation-checkpointing layer \
+    --offload-optimizer-state 0.7 --warmup 2 --steps 3
 ```
 
-With EP32 and FSDP32, `--offload-optimizer-state` moves about 109 GiB of
-FP32 master weights and AdamW moments per GPU to pinned host memory.
-
-At 70% optimizer offload, budget about 1.2 TiB of pinned RAM per eight-GPU B300 host.
+With EP32 and FSDP32, FP32 master weights and BF16 AdamW moments take about
+73 GiB per GPU. For the 16-GPU configuration with 70% offload, allow about
+0.8 TiB per eight-GPU B300 host for optimizer state alone.
 
 ## GLM-5.4 ([#137](https://github.com/modal-labs/loom/pull/137))
 
