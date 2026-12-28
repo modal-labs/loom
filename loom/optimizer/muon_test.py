@@ -106,6 +106,26 @@ def test_muon_updates_each_expert_and_projection_independently() -> None:
             _check_muon_weight(p, master, q)
 
 
+@pytest.mark.gpu
+def test_muon_expert_directions_replay() -> None:
+    from loom.engine import _deterministic_training
+    from loom.optimizer.muon import _direction
+
+    torch.manual_seed(71)
+    with _deterministic_training():
+        # Exercise both orientations and a tile boundary inside a gate/up bank.
+        for shape, gated in (((3, 576, 384), True), ((3, 384, 288), False)):
+            x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+            x[0].zero_()
+            y = _direction(x, gated)
+            assert torch.equal(
+                y.view(torch.int16), _direction(x, gated).view(torch.int16)
+            )
+            assert not y[0].count_nonzero()
+            ref = _direction(x.float(), gated)
+            assert (y.float() - ref).norm() < 0.02 * ref.norm()
+
+
 @pytest.mark.parametrize(
     ("config", "lora"),
     [
