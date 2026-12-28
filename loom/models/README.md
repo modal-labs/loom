@@ -28,8 +28,8 @@ Hugging Face revision.
 | [Muse Glimmer 1.5](muse_glimmer/) | `muse-glimmer-1.5` | 1,048,576 | Text, Image | ✔️ |
 | [Amazon Ergo](ergo/) | `ergo` | 1,048,576 | Text |  |
 
-On supported models, use `--lora-rank 0` for full fine-tuning. AdamW is the
-default optimizer. On Blackwell, add `--training-precision mxfp8` to use MXFP8
+On supported models, use `--lora-rank 0` for full fine-tuning. AdamW and Muon
+are supported. On Blackwell, add `--training-precision mxfp8` to use MXFP8
 with stochastic rounding.
 
 **Context parallelism (CP)** splits each document into mirrored chunks. Loom
