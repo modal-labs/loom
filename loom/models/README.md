@@ -130,14 +130,14 @@ All runs accumulate and reduce gradients in FP32.
 
 | Model | GPUs | Parallelism | Batch / context | Optimizer | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | --- | ---: | --- | ---: | ---: | ---: |
-| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | AdamW | 183.4 / 191.5 | 35.92% | 28,685 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW | 251.9 / 262.8 | 28.24% | 15,654 |
-| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW (BF16 moments) | 197.5 / 215.0 | 29.43% | 16,313 |
+| GPT-OSS-20B | 2× B300 | CP2 EP2 | 128K / 32K | AdamW (BF16 moments) | 144.4 / 151.9 | 36.34% | 29,015 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW (BF16 moments) | 197.5 / 215.0 | 29.88% | 16,565 |
+| GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | AdamW (FP32 moments) | 251.9 / 262.8 | 28.58% | 15,844 |
 | GPT-OSS-120B | 8× B300 | CP2 EP8 | 128K / 32K | MuonAdamW | 198.0 / 215.1 | 26.53% | 14,705 |
 
-AdamW uses FP32 moments by default. Use `--optimizer-moment-dtype bf16` for
-stochastically rounded BF16 moments or `--optimizer muon` for MuonAdamW with
-five Polar Express iterations and FP32 state.
+Use `--optimizer-moment-dtype bf16` to store AdamW moments in BF16 with
+stochastic rounding. The default is FP32. Use `--optimizer muon` for
+MuonAdamW with five Polar Express iterations and FP32 state.
 
 ## Qwen3 ([#3](https://github.com/modal-labs/loom/pull/3))
 
@@ -195,17 +195,18 @@ The frozen n-gram table uses **38.15 GiB of pinned memory per host**.
 
 Full fine-tuning keeps the n-gram table and the attention indexer frozen.
 
-These runs use pretrained weights, EP1, `--lora-rank 0` and
-`--activation-checkpointing preact_mxfp8`. Compute is BF16. Gradients and AdamW
-moments are FP32. Each step trains on 524,288 synthetic tokens.
+Each step trains on 524,288 synthetic tokens with pretrained weights, EP1,
+`--lora-rank 0`, `--activation-checkpointing preact_mxfp8` and
+`--optimizer-moment-dtype bf16`. Compute and AdamW moments use BF16.
+Master weights and gradients use FP32.
 
 | GPUs | Parallelism | Batch / context | Peak HBM (GiB) | MFU | Tokens/s/GPU |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 8× B300 | CP1 FSDP8 | 32K / 32K | 225.7 / 234.5 | 19.24% | 20,470 |
-| 8× B300 | CP2 FSDP8 | 64K / 64K | 227.1 / 236.7 | 19.39% | 20,582 |
-| 8× B300 | CP4 FSDP8 | 136K / 63K | 237.2 / 247.2 | 18.70% | 19,868 |
-| 8× B300 | CP8 FSDP8 | 256K / 63K | 231.6 / 240.2 | 18.25% | 19,382 |
-| 8× B300 | CP8 FSDP8 | 256K / 256K | 235.7 / 245.7 | 16.18% | 16,961 |
+| 8× B300 | CP1 FSDP8 | 32K / 32K | 209.3 / 218.2 | 19.34% | 20,579 |
+| 8× B300 | CP2 FSDP8 | 64K / 64K | 210.8 / 219.3 | 19.25% | 20,430 |
+| 8× B300 | CP4 FSDP8 | 136K / 63K | 220.9 / 230.3 | 18.61% | 19,766 |
+| 8× B300 | CP8 FSDP8 | 256K / 63K | 215.3 / 223.9 | 18.29% | 19,428 |
+| 8× B300 | CP8 FSDP8 | 256K / 256K | 219.4 / 229.0 | 16.13% | 16,905 |
 
 The two 63K context runs pack ten documents of lengths
 `[63, 57, 50, 48, 38, 62, 58, 52, 47, 37] × 1,024` tokens in that order.
@@ -214,6 +215,7 @@ The other runs use one full-length document per microbatch per data parallel ran
 ```bash
 LOOM_GPU=B300:8 uv run modal run -m modal_bench::main \
     --model qwen4-35b-a3b --weights pretrained --lora-rank 0 \
+    --optimizer-moment-dtype bf16 --activation-checkpointing preact_mxfp8 \
     --cp 2 --ep 1 --fsdp 8 --seq-len 65536 --microbatches 2 --warmup 2 --steps 5
 ```
 
