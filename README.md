@@ -270,8 +270,7 @@ Full fine-tuning and LoRA both accumulate parameter gradients in FP32, including
 
 `AdamWConfig()` from `loom.optimizer` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamWConfig(moment_dtype=DType.BF16))` or `--optimizer-moment-dtype bf16` to stochastically round both moments after each FP32 update.
 
-`--offload-optimizer-state 0.5` keeps about half the FP32 masters and AdamW
-moments in pinned host memory between steps. LoRA offloads only moments.
+`--offload-optimizer-state [amount]` keeps a fraction of master weights and optimizer state on pinned host memory between steps. This works with LoRA as well, which only offloads optimizer state.
 
 ### Mixture of experts
 
