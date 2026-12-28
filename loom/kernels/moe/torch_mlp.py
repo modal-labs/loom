@@ -31,9 +31,9 @@ class ReloadableWeight:
 
 
 if TYPE_CHECKING:
+    from ...layers.moe_config import MoEGradKeys
     from .cute_mlp import ExpertWeight
     from .weights.fp8_block import FP8BlockWeight
-    from .weights.mxfp8_training import MXFP8GradKeys
 
     DecodableWeight = BlockScaledTensor | ReloadableWeight | FP8BlockWeight
 
@@ -168,7 +168,8 @@ def torch_mlp(
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
-    mxfp8_grad_keys: MXFP8GradKeys | None = None,
+    compute: DType | None = None,
+    grad_keys: MoEGradKeys = (None, None),
 ) -> Tensor:
     from ..grouped_linear import grouped_linear, shared_adapter_linear
 
@@ -184,13 +185,12 @@ def torch_mlp(
         )
 
     def project(rows: Tensor, weight: ExpertWeight, index: int) -> Tensor:
-        if mxfp8_grad_keys is None:
+        if compute != DType.MXFP8 or not isinstance(weight, Tensor):
             return _reference_projection(rows, weight, ends)
         from .weights.mxfp8_training import mxfp8_project
 
-        assert isinstance(weight, Tensor)
         return mxfp8_project(
-            rows, weight, F.pad(ends, (1, 0)), grad_key=mxfp8_grad_keys[index]
+            rows, weight, F.pad(ends, (1, 0)), grad_key=grad_keys[index]
         )
 
     gu = project(x, gate_up, 0)

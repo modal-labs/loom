@@ -33,8 +33,6 @@ if TYPE_CHECKING:
     from ..peer.replicas import Replicas
     from ..routing.rows import ExpertRoutes
 
-    type MXFP8GradKeys = tuple[RoundingKey | None, RoundingKey | None]
-
 
 def _weight_operand(
     weight: Tensor, replicas: Replicas | None, *, transpose: bool = False

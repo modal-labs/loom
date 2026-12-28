@@ -180,12 +180,14 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     else:
         lora = None
         trainable = (gate.requires_grad_(), down.requires_grad_())
-    plan = build_moe_plan(x.device, save_preactivation=DType.MXFP8)
-
-    grad_keys = None
+    plan = build_moe_plan(
+        x.device,
+        compute=DType.MXFP8 if mxfp8 else DType.BF16,
+        save_preactivation=DType.MXFP8,
+    )
+    key = RoundingKey(33, x.device)
+    grad_keys = key.site("gate"), key.site("down")
     if mxfp8:
-        key = RoundingKey(33, x.device)
-        grad_keys = key.site("gate"), key.site("down")
         gate.grad_dtype = down.grad_dtype = torch.float32
 
     # Execute the same projections with explicit dispatch and a separate mix.
@@ -204,7 +206,8 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         lora=lora,
         shared_reduced=dispatch(_project_source(x, lora)) if lora else None,
         save_preactivation=plan.save_preactivation,
-        mxfp8_grad_keys=grad_keys,
+        compute=plan.compute,
+        grad_keys=grad_keys if mxfp8 else (None, None),
     )
     reference = CombineRows.apply(rows, order, inverse, scores)
     leaves = (x, scores, *trainable)
@@ -227,8 +230,9 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         return tensor.detach()
 
     with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda x: x):
+        # Supplying rounding keys must leave BF16 projections unchanged.
         actual = run_moe(
-            plan, x, ids, scores, gate, down, lora=lora, mxfp8_grad_keys=grad_keys
+            plan, x, ids, scores, gate, down, lora=lora, grad_keys=grad_keys
         )
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     torch.testing.assert_close(

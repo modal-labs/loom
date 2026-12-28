@@ -29,7 +29,7 @@ from loom.layers.moe import (
     gated_moe_flops,
     run_moe,
 )
-from loom.layers.moe_config import MoEActivation
+from loom.layers.moe_config import MoEActivation, MoEGradKeys
 from loom.numerics import DType
 
 from .base import Model
@@ -133,7 +133,6 @@ class ExpertBank(BlockScaledModule):
 
     grad_key: RoundingKey | None = None
     repeat_grad_keys: tuple[RoundingKey, ...] = ()
-    mxfp8_training = False
     gate_up_proj: nn.Parameter
     gate_proj: nn.Parameter
     up_proj: nn.Parameter
@@ -224,8 +223,8 @@ class ExpertBank(BlockScaledModule):
     def activation_format(self) -> DType:
         return (
             self._activation_format
-            if self.forward_dtype.is_block_scaled
-            else DType.BF16
+            if self.forward_dtype == self.weight_format
+            else self.forward_dtype
         )
 
     @property
@@ -257,9 +256,7 @@ class ExpertBank(BlockScaledModule):
             return self.gate_proj, self.up_proj, self.down_proj
         return self.gate_up_proj, self.down_proj
 
-    def projection_grad_keys(
-        self, visit: int
-    ) -> tuple[RoundingKey | None, RoundingKey | None]:
+    def projection_grad_keys(self, visit: int) -> MoEGradKeys:
         key = self.grad_key
         if key is None:
             return None, None
@@ -270,14 +267,18 @@ class ExpertBank(BlockScaledModule):
             return gate.site("repeat"), down.site("repeat")
         return gate, down
 
+    @property
+    def compute(self) -> DType:
+        # The CPU reference always decodes MXFP4 checkpoints.
+        if self.weight_format == DType.MXFP4 and self.down_proj.device.type == "cpu":
+            return DType.BF16
+        return self.forward_dtype
+
     def operands(
         self, pass_index: int = 0
     ) -> tuple[cute_mlp.ExpertWeight, cute_mlp.ExpertWeight]:
         if self.weight_format.is_block_scaled:
-            if self.forward_dtype == DType.BF16 or (
-                self.weight_format == DType.MXFP4
-                and self.down_proj.device.type == "cpu"
-            ):
+            if self.compute == DType.BF16:
                 return decoded_operands(self)
             return self.native.get(self, pass_index)
         return self.gate_up_proj, self.down_proj
@@ -341,6 +342,7 @@ class ExpertBank(BlockScaledModule):
             plan = build_moe_plan(
                 x.device,
                 activation=self.activation,
+                compute=self.compute,
                 backend=self.local_backend(),
                 save_preactivation=None,
             )
@@ -359,9 +361,9 @@ class ExpertBank(BlockScaledModule):
             indices,
             scores,
             *self.operands(pass_index),
-            mxfp8_grad_keys=self.projection_grad_keys(pass_index)
-            if self.mxfp8_training
-            else None,
+            grad_keys=(None, None)
+            if self.weight_format.is_block_scaled
+            else self.projection_grad_keys(pass_index),
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
             output_norm=norm,
@@ -574,13 +576,13 @@ class RoutedModel(Model):
         # Some checkpoint formats also support transient BF16 projections.
         if allow_decode:
             for bank in banks:
-                bank.forward_dtype = (
-                    bank.weight_format if family == "blackwell" else DType.BF16
-                )
+                if bank.weight_format.is_block_scaled:
+                    bank.forward_dtype = (
+                        bank.weight_format if family == "blackwell" else DType.BF16
+                    )
         key = (
             model_rounding_key(self)
-            if mode == "stochastic"
-            and (first.forward_dtype.is_block_scaled or first.mxfp8_training)
+            if mode == "stochastic" and first.forward_dtype.is_block_scaled
             else None
         )
         for i, bank in enumerate(banks):
@@ -601,9 +603,12 @@ class RoutedModel(Model):
         banks = self.expert_banks()
         bank = banks[0]
         group = self.expert_parallel.group if self.expert_parallel is not None else None
+        # Mixed native formats can share one plan and peer workspace.
+        formats = {b.compute for b in banks}
         plan = build_moe_plan(
             bank.down_proj.device,
             group=group,
+            compute=bank.compute if len(formats) == 1 else None,
             backend=bank.local_backend() if peer is None else "auto",
             activation=bank.activation,
             save_preactivation=self._save_preactivation,
@@ -646,8 +651,6 @@ class RoutedModel(Model):
                 hidden=bank.hidden_size,
                 experts_per_rank=bank.num_experts,
                 lora_rank=self._expert_lora_capacity,
-                compute=DType.MXFP8 if self.mxfp8_training else bank.forward_dtype,
-                mxfp8_training=self.mxfp8_training,
             )
         )
         self.peer_tokens_per_rank = tokens_per_rank
@@ -686,9 +689,7 @@ class RoutedModel(Model):
             )
 
         trainable = first.down_proj.requires_grad
-        if first.mxfp8_training:
-            forward = backward = DType.MXFP8
-        elif first.weight_format.is_block_scaled:
+        if first.weight_format.is_block_scaled or first.forward_dtype.is_block_scaled:
             forward = formats(b.forward_dtype for b in banks)
             backward = formats(b.backward_dtype for b in banks)
         else:
@@ -723,7 +724,7 @@ class RoutedModel(Model):
         family = training_gpu_family(first.down_proj.device)
         if ep is not None and family == "hopper":
             backend = "hopper_peer_transient_bf16" if packed else "hopper_peer_bf16"
-        elif first.mxfp8_training or native:
+        elif native:
             backend = "cute_blockscaled_grouped_mm"
         elif packed:
             if backend == "cute":

@@ -12,7 +12,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.nn import functional as F
 
-from ...layers.moe_config import MoEActivation
+from ...layers.moe_config import MoEActivation, MoEGradKeys
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from ..lora import lora_linear
@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
 
     from .torch_mlp import DecodableWeight
-    from .weights.mxfp8_training import MXFP8GradKeys
 
     ExpertWeight = Tensor | DecodableWeight | NativePeerWeight
 
@@ -244,7 +243,8 @@ def routed_mlp(
     down: ExpertWeight,
     *,
     routes: ExpertRoutes | None = None,
-    mxfp8_grad_keys: MXFP8GradKeys | None = None,
+    compute: DType | None = None,
+    grad_keys: MoEGradKeys = (None, None),
     adapter_ends: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     shared_reduced: Tensor | None = None,
@@ -285,7 +285,8 @@ def routed_mlp(
     if rows.ndim != 2 or rows.dtype != torch.bfloat16 or not rows.is_cuda:
         raise ValueError("routed_mlp requires a 2D CUDA BF16 input")
     peer = routes.peer if routes is not None else None
-    peer_projection = peer is not None and mxfp8_grad_keys is None
+    mx_training = compute == DType.MXFP8 and isinstance(gate_up, Tensor)
+    peer_projection = peer is not None and not mx_training
     if not peer_projection and torch.cuda.get_device_capability(rows.device)[0] != 10:
         raise ValueError("routed_mlp requires a Blackwell SM100/SM103 GPU")
     replicas = peer.replicas if peer is not None else None
@@ -303,7 +304,7 @@ def routed_mlp(
         raise ValueError("incompatible expert projection shapes or cumulative ends")
     for weight in (gate_up, down):
         if weight.device != rows.device or (
-            mxfp8_grad_keys is None
+            not mx_training
             and isinstance(weight, Tensor)
             and weight.dtype != rows.dtype
         ):
@@ -328,25 +329,16 @@ def routed_mlp(
                 "peer projections require contiguous BF16 biases, frozen for packed banks"
             )
     mx_gate = mx_down = None
-    if mxfp8_grad_keys is not None:
+    if mx_training:
         if (
             lora is not None
             or not isinstance(gate_up, Tensor)
             or not isinstance(down, Tensor)
         ):
             raise ValueError("MXFP8 training requires two tensor weights without LoRA")
-        gate_key, down_key = mxfp8_grad_keys
+        gate_key, down_key = grad_keys
         mx_gate = MXFP8ProjectionState(gate_up, gate_key, replicas)
         mx_down = MXFP8ProjectionState(down, down_key, replicas)
-    elif isinstance(gate_up, NativePeerWeight) or isinstance(down, NativePeerWeight):
-        if not (
-            isinstance(gate_up, NativePeerWeight)
-            and isinstance(down, NativePeerWeight)
-            and gate_up.weight_format == down.weight_format
-        ):
-            raise ValueError(
-                "both expert banks must use the same native block-scaled path"
-            )
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
     if lora is not None and peer is None:

@@ -291,6 +291,8 @@ finally:
 
 Pass states `[T, H]`, expert IDs and scores `[T, K]`, interleaved gate/up weights `[E, 2I, H]` and down weights `[E, H, I]`. For EP, pass both `group` and `peer=MoEWorkspace(...)` to `build_moe_plan`. Compatible layers can share a plan. Close it on all ranks after the last backward pass.
 
+For MXFP8 training, set `compute=DType.MXFP8` in `build_moe_plan` for either dense or packed weights. Pass `grad_keys=(gate_key, down_key)` to `run_moe` for stochastic gradient rounding. Omit the keys for nearest rounding.
+
 Hopper and Blackwell pipeline gate/up reads over NVLink. Down and input-gradient GEMMs write directly to source GPUs. Trainable MXFP8 weights need a separate return step for FP32 weight gradients.
 
 | Frozen expert format | Blackwell | Hopper |

@@ -46,8 +46,11 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
         # Narrow projections spend more time casting than they save on GEMMs.
         minimum = min(head.in_features, 2048)
 
+    if any(bank.moe_plan is not None and bank.moe_plan.uses_peer for bank in banks):
+        raise ValueError("close the peer workspace before changing expert kernels")
     for i, bank in enumerate(banks):
-        bank.mxfp8_training = enabled
+        bank.moe_plan = None
+        bank.forward_dtype = DType.MXFP8 if enabled else DType.BF16
         bank.grad_key = key.site(f"experts.{i}") if key else None
 
     converted = False
@@ -79,7 +82,11 @@ def training_blocks(model: nn.Module) -> dict[Tensor, tuple[int, int]]:
     for module in model.modules():
         if isinstance(module, Linear) and module.mxfp8_training:
             weights.append(module.weight)
-        elif isinstance(module, ExpertBank) and module.mxfp8_training:
+        elif (
+            isinstance(module, ExpertBank)
+            and module.weight_format == DType.BF16
+            and module.forward_dtype == DType.MXFP8
+        ):
             weights.extend(module.projection_weights())
     return dict.fromkeys(weights, (32, 32))
 
