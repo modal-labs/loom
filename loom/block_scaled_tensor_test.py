@@ -263,6 +263,8 @@ def _worker(rank: int, root: Path) -> None:
             cases = [(0, bank)]
             if bank.ndim == 3:
                 cases.extend([(1, bank), (1, bank[:1])])
+                if bank.is_mxfp8_2d:
+                    cases.extend([(2, bank), (0, bank[0]), (1, bank[0])])
             for dim, weight in cases:
                 assert isinstance(weight, BlockScaledTensor)
                 model = nn.Sequential(_Bank(weight.clone()))

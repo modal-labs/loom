@@ -75,7 +75,7 @@ def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
 
 
 def training_blocks(model: nn.Module) -> dict[Tensor, tuple[int, int]]:
-    """Resolve the selected projections after FSDP has replaced parameters."""
+    """Resolve the selected projections before or after FSDP replaces parameters."""
     from .moe import ExpertBank
 
     weights = []
@@ -92,48 +92,31 @@ def training_blocks(model: nn.Module) -> dict[Tensor, tuple[int, int]]:
 
 
 def _rank_major_gather(group: FSDPParamGroup) -> None:
-    """Let the extension interleave row shards separately for codes and scales.
+    """Let the extension interleave shards separately for codes and scales.
 
     FSDP otherwise reshapes both components to the logical weight size. Keep
     the actual placement for reducing the dense gradient.
     """
     original = group._all_gather_output_fn
-    rows = [
-        p
+    placements = [
+        (p, p.fsdp_placement)
         for p in group.fsdp_params
-        if p.fsdp_placement.dim == 1
+        if p.fsdp_placement.dim != 0
         and isinstance(local(p.sharded_param), BlockScaledTensor)
     ]
-    if not rows:
+    if not placements:
         return
 
     def gather(*args: Any, **kwargs: Any) -> None:
         try:
-            for p in rows:
+            for p, _ in placements:
                 p.fsdp_placement = Shard(0)
             original(*args, **kwargs)
         finally:
-            for p in rows:
-                p.fsdp_placement = Shard(1)
+            for p, placement in placements:
+                p.fsdp_placement = placement
 
     group._all_gather_output_fn = gather
-
-
-def _can_pack(p: Tensor, block_shape: tuple[int, int], optimizer: Optimizer) -> bool:
-    # Only independent full tiles may be quantized on different ranks.
-    if isinstance(p, DTensor):
-        placement = p.placements[-1]
-        assert isinstance(placement, Shard)
-        if p.size(placement.dim) % p.device_mesh.size(-1):
-            return False
-    shape = list(local(p).shape)
-    if optimizer.shards and (shard := optimizer.shards.get(p)):
-        if shape[shard.dim] % shard.group.size():
-            return False
-        shape[shard.dim] = shard.length
-    return min(shape) > 0 and all(
-        size % block == 0 for size, block in zip(shape[-2:], block_shape, strict=True)
-    )
 
 
 @torch.no_grad()
@@ -151,13 +134,9 @@ def pack_training_weights(
     ]
     handles = {fp.sharded_param: fp for group in groups for fp in group.fsdp_params}
 
+    if any(not p.requires_grad or p.dtype != torch.bfloat16 for p in blocks):
+        raise ValueError("MXFP8 training requires trainable BF16 projections")
     for p, shape in blocks.items():
-        if (
-            not p.requires_grad
-            or p.dtype != torch.bfloat16
-            or not _can_pack(p, shape, optimizer)
-        ):
-            continue
         # Pack one leaf at a time so the full BF16 and packed models never coexist.
         optimizer.preserve_master(p)
         packed = BlockScaledTensor.quantize(

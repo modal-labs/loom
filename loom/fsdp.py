@@ -23,6 +23,7 @@ from .optimizer.accumulation import (
     configure_gradient_accumulation,
     full_fine_tuning,
 )
+from .optimizer.sharding import block_shard_dims
 from .parallelism import expert_shards
 
 if TYPE_CHECKING:
@@ -89,17 +90,39 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     return local
 
 
+def _training_placements(model: nn.Module, layout: Parallelism) -> dict[int, Shard]:
+    """Plan packed weights before FSDP starts replacing the original parameters."""
+    from .models.mxfp8 import training_blocks
+
+    experts = expert_shards(model) if layout.ep > 1 else set()
+    placements = {}
+    for p, block in training_blocks(model).items():
+        expert = p in experts
+        dim, _ = block_shard_dims(
+            p.shape,
+            block,
+            fsdp=layout.efsdp if expert else layout.fsdp,
+            replicas=layout.expert_replicas if expert else layout.dense_replicas,
+        )
+        # Do not keep the original, unsharded weights alive.
+        placements[id(p)] = Shard(dim)
+    return placements
+
+
 def _shard_unit(
     module: nn.Module,
     mesh: DeviceMesh,
     ignored: set[nn.Parameter],
+    placements: dict[int, Shard],
     *,
     expert_bank: bool = False,
 ) -> None:
     shards = mesh.size(-1)
 
     def placement(p: nn.Parameter) -> Shard:
-        # Packed banks can split across experts or rows, never across K.
+        if id(p) in placements:
+            return placements[id(p)]
+        # Frozen packed banks can split across experts or rows, never across K.
         # Unlike dense parameters their physical components cannot be padded.
         if p.size(0) % shards:
             if isinstance(p, BlockScaledTensor):
@@ -129,6 +152,7 @@ def _shard_experts(
     ranks: torch.Tensor,
     device: str,
     ignored: set[nn.Parameter],
+    placements: dict[int, Shard],
     defer_replica_sync: bool,
 ) -> None:
     # Hold the EP coordinate fixed. Ranks at that position in consecutive
@@ -145,7 +169,7 @@ def _shard_experts(
     )
 
     for bank in banks:
-        _shard_unit(bank, mesh, ignored, expert_bank=True)
+        _shard_unit(bank, mesh, ignored, placements, expert_bank=True)
         assert isinstance(bank, FSDPModule)
         # Dispatch already summed contributions from every source in an EP
         # group. The optimizer handles the remaining replica average.
@@ -170,6 +194,7 @@ def shard_model(
         raise ValueError("FSDP wire formats were configured for a different layout")
 
     ignored = local_parameters(model, layout)
+    placements = _training_placements(model, layout)
     banks = _expert_banks(model)
     blocks = tuple(getattr(model, "decoder_layers", tuple)())
     device = next(model.parameters()).device.type
@@ -198,7 +223,7 @@ def shard_model(
             # Input embeddings can be large. In the root FSDP parameter group,
             # the full table stays in memory throughout the decoder. Shard it
             # separately so we can free it right after lookup.
-            _shard_unit(embedding, mesh, ignored)
+            _shard_unit(embedding, mesh, ignored, placements)
             assert isinstance(embedding, FSDPModule)
             # Embedding backward only needs the token IDs and output gradients.
             embedding.set_unshard_in_backward(False)
@@ -211,11 +236,13 @@ def shard_model(
             prepare()
     sharded_banks = set()
     if layout.ep > 1 and layout.efsdp > 1:
-        _shard_experts(banks, layout, ranks, device, ignored, defer_replica_sync)
+        _shard_experts(
+            banks, layout, ranks, device, ignored, placements, defer_replica_sync
+        )
         sharded_banks = set(banks)
     forward_order = []
     for block in blocks:
-        _shard_unit(block, mesh, ignored)
+        _shard_unit(block, mesh, ignored, placements)
         forward_order.append(block)
         if sharded_banks:
             forward_order.extend(m for m in block.modules() if m in sharded_banks)
@@ -224,7 +251,7 @@ def shard_model(
     # FSDP already prefetches in reverse execution order during backward.
     for current, following in pairwise(forward_order):
         current.set_modules_to_forward_prefetch([following])
-    _shard_unit(model, mesh, ignored)
+    _shard_unit(model, mesh, ignored, placements)
     if hasattr(model, "expert_row_counts"):
         register_fsdp_forward_method(model, "expert_row_counts")
     setattr(model, "loom_parallelism", layout)

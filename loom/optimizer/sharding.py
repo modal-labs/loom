@@ -58,6 +58,36 @@ def _largest_shard_shape(p: Tensor) -> list[int]:
     return shape
 
 
+def block_shard_dims(
+    shape: tuple[int, ...],
+    block_shape: tuple[int, int],
+    *,
+    fsdp: int,
+    replicas: int,
+    fsdp_dim: int | None = None,
+) -> tuple[int, int]:
+    """Prefer whole experts, then rows, then columns at each sharding stage."""
+    blocks = (1,) * (len(shape) - 2) + block_shape
+    axes = range(len(shape)) if fsdp_dim is None else (fsdp_dim,)
+    for i in axes:
+        # Check both stages before committing to an FSDP axis. Splitting
+        # columns can leave enough complete rows for the optimizer.
+        shard = list(shape)
+        shard[i], remainder = divmod(shard[i], fsdp)
+        if remainder or not all(
+            n > 0 and n % b == 0 for n, b in zip(shard, blocks, strict=True)
+        ):
+            continue
+        for j, block in enumerate(blocks):
+            if shard[j] % (replicas * block) == 0:
+                return i, j
+    h, w = block_shape
+    raise ValueError(
+        f"Cannot pack MXFP8 weight {tuple(shape)} with FSDP={fsdp} and "
+        f"ZeRO-1={replicas}: each shard must contain complete {h}×{w} tiles"
+    )
+
+
 def optimizer_shards(
     model: nn.Module,
     params: list[nn.Parameter],
@@ -67,7 +97,7 @@ def optimizer_shards(
     block_shapes: dict[Tensor, tuple[int, int]] | None = None,
 ) -> dict[Tensor, OptimizerShard]:
     world = dist.group.WORLD
-    if world is None or world.size() == 1:
+    if not block_shapes and (world is None or world.size() == 1):
         return {}
     ep = getattr(model, "expert_parallel", None)
 
@@ -98,32 +128,34 @@ def optimizer_shards(
             continue
         if isinstance(p, DTensor):
             mesh = fsdp_mesh(p.device_mesh)
-            if mesh is None or mesh.size(-1) == 1:
-                continue
         else:
             group = ep.replica_group if ep and p in experts else world
-            if group is None or group.size() == 1:
-                continue
-            mesh = replica_mesh(group, p.device.type)
+            mesh = (
+                replica_mesh(group, p.device.type)
+                if group is not None and group.size() > 1
+                else None
+            )
 
-        # A small expert bank can have fewer experts than replicas. Split
-        # projection rows instead. Pick the same dimension on uneven FSDP ranks.
-        shape = _largest_shard_shape(p)
-        n = mesh.size(-1)
-        dim = next(
-            (i for i, size in enumerate(shape) if size and size % n == 0),
-            max(range(p.ndim), key=shape.__getitem__),
-        )
+        # Validate the actual compute placement even without optimizer sharding.
+        n = mesh.size(-1) if mesh is not None else 1
+        dim = None
         if block_shapes and p in block_shapes:
-            # Prefer an axis that keeps every quantization block on one rank.
-            blocks = (1,) * (p.ndim - 2) + block_shapes[p]
+            placement = p.placements[-1] if isinstance(p, DTensor) else None
+            _, dim = block_shard_dims(
+                p.shape,
+                block_shapes[p],
+                fsdp=p.device_mesh.size(-1) if isinstance(p, DTensor) else 1,
+                replicas=n,
+                fsdp_dim=placement.dim if isinstance(placement, Shard) else None,
+            )
+        if mesh is None or n == 1:
+            continue
+        if dim is None:
+            # Pick the same dimension on uneven FSDP ranks.
+            shape = _largest_shard_shape(p)
             dim = next(
-                (
-                    i
-                    for i, b in enumerate(blocks)
-                    if shape[i] and shape[i] % (n * b) == 0
-                ),
-                dim,
+                (i for i, size in enumerate(shape) if size and size % n == 0),
+                max(range(p.ndim), key=shape.__getitem__),
             )
         group = mesh.get_group("replicate")
         length, start = Shard.local_shard_size_and_offset(
