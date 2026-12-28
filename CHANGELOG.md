@@ -2,6 +2,23 @@
 
 ## Latest
 
+### 0.4.2 (2026-12-28)
+
+- Loom now supports the [Muon optimizer](https://arxiv.org/abs/2505.16932),
+  including FSDP and optimizer state offload.
+- Full fine-tuning now accumulates gradients in FP32, consistent with LoRA.
+  Previously, it used BF16 with stochastic rounding.
+- We replaced `mxfp8_a2a` with `bf16_a2a` for gradient reduction. Following
+  [DeepSeek-V4](https://arxiv.org/pdf/2606.19348#page=20)'s pretraining
+  approach, we stochastically round matrix gradients to BF16 for all-to-all
+  exchange and sum them in FP32.
+- AdamW can now store both moments in BF16 with stochastic rounding, saving
+  4 bytes per parameter.
+- Keeping weights packed between steps reduces memory use and communication
+  in MXFP8 training.
+- New CuTeDSL kernels for QKV short convolution improve GLM-5.3-Flash full
+  fine-tuning throughput by 6.15% at 256K context on 32x GB200.
+
 ### 0.4.1 (2026-12-27)
 
 - Loom now supports LoRA training for Amazon Ergo, measuring 29% MFU, 1,792
