@@ -17,9 +17,9 @@ fine-tuning.
   exchange and sum them in FP32.
 - AdamW can now store both moments in BF16 with stochastic rounding, saving
   4 bytes per parameter.
-- Keeping weights packed between steps and during all-gathers reduces memory
-  use and communication volume in MXFP8 training.
-- New CuTeDSL kernels for QKV short convolution improved GLM-5.3-Flash full
+- Keeping weights packed between steps reduces memory use and communication
+  in MXFP8 training.
+- New CuTeDSL kernels for QKV short convolution improve GLM-5.3-Flash full
   fine-tuning throughput by 6.15% at 256K context on 32x GB200.
 
 ### 0.4.1 (2026-12-27)
