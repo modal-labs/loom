@@ -93,6 +93,7 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
         layer.mlp.experts = make_experts(
             model.backbone.config, packed=True, device="meta"
         )
+    model.configure_training(TrainingConfig())
     packed = model.expert_precision(pretrained=True)
     assert batch_flop_count(model, [512, 514]) == dense_count
     assert sum(p.numel() for p in model.parameters()) == parameters
@@ -108,20 +109,3 @@ def test_packed_gpt_oss_reports_same_useful_work_with_fewer_resident_bytes() -> 
         == packed["router_weight_dtype"]
         == "torch.bfloat16"
     )
-
-
-def test_packed_reference_metadata() -> None:
-    from loom.models.gpt_oss.experts import make_experts
-    from loom.models.moe import ExpertBank
-
-    model = build_model("gpt-oss-20b", device="meta", dtype=torch.bfloat16, lora_rank=8)
-    assert isinstance(model, GptOss)
-    for layer in model.backbone.layers:
-        layer.mlp.experts = make_experts(
-            model.backbone.config, packed=True, device="meta"
-        )
-    model.configure_training(TrainingConfig())
-    assert model.backbone.layers[0].mlp.experts.forward.__func__ is ExpertBank.forward
-    precision = model.expert_precision(pretrained=True)
-    assert precision["resident_dtype"] == "mxfp4"
-    assert precision["forward_arithmetic"] == "bf16"
