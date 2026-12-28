@@ -43,7 +43,7 @@ def test_miles_ep1_checkpoint_uses_loom_training_state(tmp_path: Path) -> None:
         )
         checkpoint.save(actor, 0)
         assert not optimizer.state
-        model.weight.grad = torch.ones_like(model.weight)
+        model(torch.ones(1, 2, dtype=model.weight.dtype)).sum().backward()
         optimizer.step()
         scheduler.step()
         actor.global_step = 1
