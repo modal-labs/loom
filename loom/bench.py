@@ -1,4 +1,4 @@
-"""Benchmark AdamW updates over a fixed set of microbatches."""
+"""Benchmark optimizer updates over a fixed set of microbatches."""
 
 from __future__ import annotations
 
@@ -648,7 +648,7 @@ def _benchmark(
         ]
 
     host = host_fingerprint()
-    # Benchmark warmup advances AdamW so timed steps use steady-state buffers.
+    # Benchmark warmup advances the optimizer so timed steps use steady-state buffers.
     for step in range(args.warmup):
         sft_step(trainer, step_batches(step))
     if world_size > 1:
@@ -815,7 +815,6 @@ def _benchmark(
         "offload_optimizer_state": config.offload_optimizer_state,
         "optimizer": config.optimizer.name,
         "optimizer_moment_dtype": args.optimizer_moment_dtype,
-        "fused_optimizer": device.type == "cuda",
         "lr": args.lr,
         "parallelism": args.parallelism.report() | {"pp": 1, "tp": 1},
         "torch": str(torch.__version__),

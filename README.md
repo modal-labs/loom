@@ -243,7 +243,7 @@ Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This fo
 
 EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/peer/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
 
-For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and AdamW moments across both hosts while keeping compute weights local to each host.
+For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and optimizer state across both hosts while keeping compute weights local to each host.
 
 FSDP and ZeRO-1 reduce gradients in FP32 by default. With `--fsdp-reduce-scatter bf16_a2a`, Loom stochastically rounds matrix gradients to BF16 for all-to-all exchange and sums them in FP32.
 
@@ -268,7 +268,11 @@ MXFP8 compression can change SwiGLU gradients. On Blackwell, MXFP8 and FP4 peer 
 
 Full fine-tuning and LoRA both accumulate parameter gradients in FP32, including when using compressed gradient communication.
 
-`AdamWConfig()` from `loom.optimizer` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamWConfig(moment_dtype=DType.BF16))` or `--optimizer-moment-dtype bf16` to stochastically round both moments after each FP32 update.
+Import `AdamWConfig` and `MuonAdamWConfig` from `loom.optimizer`.
+
+`AdamWConfig()` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamWConfig(moment_dtype=DType.BF16))` or `--optimizer-moment-dtype bf16` to stochastically round both moments after each FP32 update.
+
+For full fine-tuning, `TrainingConfig(optimizer=MuonAdamWConfig())` or `--optimizer muon` applies Muon to hidden linear and expert projections and AdamW to the remaining weights, including embeddings and the output head. Both share one learning rate. Muon uses five [Polar Express](https://arxiv.org/abs/2505.16932) iterations per matrix, scales the update to match AdamW's RMS and keeps one FP32 momentum buffer.
 
 `--offload-optimizer-state [amount]` keeps a fraction of master weights and optimizer state on pinned host memory between steps. This works with LoRA as well, which only offloads optimizer state.
 

@@ -160,7 +160,7 @@ def test_bf16_moments_follow_fp32_adamw_without_bias(offload: bool) -> None:
     x = torch.randn(1 << 16, dtype=torch.bfloat16, device="cuda")
     grad = torch.randn_like(x, dtype=torch.float32) / 128
 
-    def run(dtype: DType) -> torch.optim.AdamW:
+    def run(dtype: DType) -> torch.optim.Optimizer:
         model = nn.ParameterList([x.clone()])
         _, opt = training_optimizer(
             model,

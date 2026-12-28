@@ -41,14 +41,9 @@ from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
-from .optimizer._config import AdamWConfig, validate_offload_fraction
-from .optimizer.adam import AdamW
-from .parallelism import (
-    ExpertParallel,
-    Parallelism,
-    SupportsContextParallel,
-    expert_shards,
-)
+from .optimizer import AdamWConfig, Optimizer, OptimizerConfig
+from .optimizer._config import validate_offload_fraction
+from .parallelism import ExpertParallel, Parallelism, SupportsContextParallel
 
 if TYPE_CHECKING:
     from .async_checkpoint import AdapterSave, AdapterWriter
@@ -111,7 +106,7 @@ class TrainingConfig:
     activation_checkpointing: ActivationCheckpointing | None = (
         ActivationCheckpointing.PREACT_MXFP8
     )
-    optimizer: AdamWConfig = AdamWConfig()
+    optimizer: OptimizerConfig = AdamWConfig()
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_reduce_scatter: str | None = None
@@ -125,8 +120,8 @@ class TrainingConfig:
             and self.expert_grad_rounding != "stochastic"
         ):
             raise ValueError("MXFP8 training uses stochastic rounding")
-        if not isinstance(self.optimizer, AdamWConfig):
-            raise TypeError("optimizer must be an AdamWConfig")
+        if not isinstance(self.optimizer, OptimizerConfig):
+            raise TypeError("optimizer must be an OptimizerConfig")
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         object.__setattr__(
@@ -317,7 +312,7 @@ class Trainer:
         self._broadcast_buffers = broadcast_buffers
         self._active = False
         self._group: dist.ProcessGroup | None = None
-        self._optimizer: torch.optim.AdamW | None = None
+        self._optimizer: Optimizer | None = None
         self._writer: AdapterWriter | None = None
         self.context_group: dist.ProcessGroup | None = None
         self._owns_context_group = False
@@ -410,7 +405,7 @@ class Trainer:
     def _from_prepared(
         cls,
         model: nn.Module,
-        optimizer: torch.optim.AdamW | None,
+        optimizer: Optimizer | None,
         *,
         context_group: dist.ProcessGroup | None = None,
     ) -> Self:
@@ -424,7 +419,7 @@ class Trainer:
         trainer._bind(optimizer)
         return trainer
 
-    def _bind(self, optimizer: torch.optim.AdamW | None) -> None:
+    def _bind(self, optimizer: Optimizer | None) -> None:
         from .adapters import parameters_by_slot
 
         self._group = _training_group(self.model)
@@ -447,7 +442,7 @@ class Trainer:
         self._active = True
 
     @property
-    def optimizer(self) -> torch.optim.AdamW:
+    def optimizer(self) -> Optimizer:
         if not self._active or self._optimizer is None:
             raise RuntimeError(
                 "An active training context with an optimizer is required"
@@ -716,7 +711,7 @@ class Trainer:
             for i in metrics.skipped_slots:
                 del active[i]
 
-            # AdamW skips leaves with grad=None, including weight decay and the
+            # The optimizer skips leaves with grad=None, including weight decay and the
             # step counter. Keep the same optimizer groups for schedulers and DCP.
             held = [
                 (p, p.grad)
@@ -734,9 +729,8 @@ class Trainer:
             elif active:
                 optimizer.step()
         finally:
-            if isinstance(optimizer, AdamW):
-                # A nonfinite norm can abort before step consumes the scale.
-                optimizer.gradient_multiplier = None
+            # A nonfinite norm can abort before step consumes the scale.
+            optimizer.gradient_multiplier = None
             for p, grad in held:
                 p.grad = grad
             for group, previous in zip(optimizer.param_groups, saved, strict=True):
@@ -956,121 +950,27 @@ def training_optimizer(
     *,
     broadcast_buffers: bool = True,
     parallelism: Parallelism | None = None,
-    optimizer: AdamWConfig = AdamWConfig(),
+    optimizer: OptimizerConfig = AdamWConfig(),
     offload_optimizer_state: float = 0.0,
-) -> tuple[nn.Module, torch.optim.AdamW]:
+) -> tuple[nn.Module, Optimizer]:
     """Shard or register replicas and initialize the requested optimizer."""
-    from .fsdp import local_parameters, shard_model
-    from .optimizer.accumulation import (
-        configure_gradient_accumulation,
-        full_fine_tuning,
+    if not isinstance(optimizer, OptimizerConfig):
+        raise TypeError("optimizer must be an OptimizerConfig")
+    return model, optimizer.build(
+        model,
+        lr,
+        device=device,
+        broadcast_buffers=broadcast_buffers,
+        parallelism=parallelism,
+        offload_optimizer_state=offload_optimizer_state,
     )
-    from .optimizer.sharding import optimizer_shards
-    from .parameter_policy import compressed_gradients
-
-    offload_optimizer_state = validate_offload_fraction(offload_optimizer_state)
-    full = full_fine_tuning(model)
-    if not isinstance(optimizer, AdamWConfig):
-        raise TypeError("optimizer must be an AdamWConfig")
-    moment_dtype = optimizer.moment_dtype
-    if not full and moment_dtype != DType.FP32:
-        raise ValueError(
-            "BF16 optimizer moments require full fine-tuning (lora_rank=0)"
-        )
-    configured = getattr(model, "loom_parallelism", None)
-    layout = (
-        parallelism or configured or getattr(model, "_fsdp_wire_layout", Parallelism())
-    )
-    if layout != getattr(model, "_fsdp_wire_layout", layout):
-        raise ValueError("optimizer parallelism differs from the FSDP wire layout")
-    if configured is not None and layout != configured:
-        raise ValueError("optimizer parallelism differs from the model's FSDP mesh")
-    if full and layout.fsdp == 1:
-        configure_gradient_accumulation(model)
-    if layout.fsdp > 1:
-        if configured is None:
-            shard_model(model, layout, defer_replica_sync=full)
-    elif (
-        dist.is_initialized()
-        and dist.get_world_size() > 1
-        and getattr(model, "expert_parallel", None) is None
-    ):
-        _register_replicas(model, broadcast_buffers)
-    # Fused AdamW cannot mix DTensors and ordinary tensors in one call.
-    # Keep full fine-tuning groups stable across changes to FSDP and EP.
-    local = local_parameters(model, layout)
-    owners = (
-        expert_shards(model)
-        if getattr(model, "expert_parallel", None) is not None
-        or (full and hasattr(model, "expert_sharded_parameters"))
-        else set()
-    )
-    params = [p for p in model.parameters() if p.requires_grad]
-    groups = [
-        {"params": group}
-        for group in (
-            [p for p in params if p not in owners and p not in local],
-            [p for p in params if p in owners],
-            [p for p in params if p not in owners and p in local],
-        )
-        if group
-    ]
-    cuda = device.type == "cuda"
-    shards = None
-    if full:
-        shards = optimizer_shards(model, params, owners, compressed_gradients(model))
-    if (
-        full
-        or (cuda and offload_optimizer_state)
-        or any(p.dtype in (torch.float16, torch.bfloat16) for p in params)
-    ):
-        ep = getattr(model, "expert_parallel", None)
-        offsets = None
-        if ep is not None and moment_dtype == DType.BF16:
-            offsets = {p: ep.group.rank() * p.numel() for p in owners}
-        opt = AdamW(
-            groups,
-            moment_dtype=moment_dtype,
-            expert_offsets=offsets,
-            lr=lr,
-            fused=cuda,
-            foreach=False,
-            offload_optimizer_state=offload_optimizer_state if cuda else 0.0,
-            shards=shards,
-        )
-    else:
-        opt = torch.optim.AdamW(groups, lr=lr, fused=cuda, foreach=False)
-    return model, opt
-
-
-def _register_replicas(model: nn.Module, broadcast_buffers: bool) -> None:
-    """Start every replica from rank 0's weights and reduce over the world."""
-    from torch.distributed.utils import (
-        _sync_module_states,
-        _verify_param_shape_across_processes,
-    )
-
-    from .block_scaled_tensor import broadcast_block_scaled
-
-    group = dist.group.WORLD
-    assert group is not None
-    skipped = broadcast_block_scaled(model)
-    trainable: list[Tensor] = [
-        p
-        for name, p in model.named_parameters()
-        if p.requires_grad and name not in skipped
-    ]
-    if trainable:
-        _verify_param_shape_across_processes(group, trainable)
-    _sync_module_states(model, group, 250 * 1024 * 1024, 0, skipped, broadcast_buffers)
-    setattr(model, "loom_replicas", True)
 
 
 @contextmanager
 def temporary_update(
-    model: nn.Module, optimizer: torch.optim.AdamW
-) -> Generator[torch.optim.AdamW]:
-    """Run one warmup or trace step without changing weights, AdamW state or RNG."""
+    model: nn.Module, optimizer: torch.optim.Optimizer
+) -> Generator[torch.optim.Optimizer]:
+    """Run one warmup or trace step without changing weights, optimizer state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()
         for group in optimizer.param_groups
@@ -1078,10 +978,10 @@ def temporary_update(
     ]
     saved = [p.detach().clone() for p in params]
     # Keep warmup on the same optimizer path, including any FP32 masters.
-    from .optimizer.adam import fresh_optimizer
+    from .optimizer.base import fresh_optimizer
 
     scratch = fresh_optimizer(optimizer)
-    if isinstance(scratch, AdamW):
+    if isinstance(scratch, Optimizer):
         scratch.discard_after_step = True
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))

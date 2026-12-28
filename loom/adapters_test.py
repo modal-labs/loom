@@ -25,6 +25,7 @@ from loom.adapters import scaled_factors
 from loom.engine import PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.linear import LoRALinear
+from loom.optimizer import AdamW
 from loom.train import batch_flop_count
 
 A = torch.arange(9)[None] + 40
@@ -50,6 +51,7 @@ def test_adamw_settings_last_for_one_adapters_update() -> None:
     )
     own = [((0.5, 0.9), 1e-3, 0.3), ((0.8, 0.95), EPS, 0.0)]
     with Trainer(model) as trainer:
+        assert isinstance(trainer.optimizer, AdamW)
         for group in trainer.optimizer.param_groups:
             group["eps"] = EPS
         # The second round continues each adapter's own moments.
