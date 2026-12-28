@@ -11,6 +11,7 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from ..hardware import training_gpu_family
 from .adam import AdamW
 from .sharding import OptimizerShard, buckets
 
@@ -54,10 +55,26 @@ def _orthogonalize(x: Tensor) -> Tensor:
     if tall:
         x = x.mT
     x = x / torch.linalg.vector_norm(x, dim=(-2, -1), keepdim=True).clamp_min_(1e-7)
-    for _ in range(5):
-        gram = x @ x.mT
-        poly = torch.baddbmm(gram, gram, gram, beta=-4.775, alpha=2.0315)
-        x = torch.baddbmm(x, poly, x, beta=3.4445)
+    a, b, c = 3.4445, -4.775, 2.0315
+    rows, cols = x.shape[-2:]
+    # QuACK mirrors off-diagonal tiles and needs 16-byte aligned strides.
+    if (
+        rows >= 256
+        and rows % 8 == cols % 8 == 0
+        and x.dtype == torch.bfloat16
+        and training_gpu_family(x.device) is not None
+    ):
+        from quack.gemm_interface import gemm_add, gemm_symmetric
+
+        for _ in range(5):
+            gram = gemm_symmetric(x, x.mT)
+            poly = gemm_symmetric(gram, gram.mT, C=gram, beta=b, alpha=c)
+            x = gemm_add(poly, x, C=x, beta=a, tuned=False)
+    else:
+        for _ in range(5):
+            gram = x @ x.mT
+            poly = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+            x = torch.baddbmm(x, poly, x, beta=a)
     return x.mT if tall else x
 
 

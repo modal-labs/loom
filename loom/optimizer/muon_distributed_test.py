@@ -143,8 +143,8 @@ def _cuda_worker(rank: int, store: str) -> None:
     # One full exchange and one with an idle rank, plus an uneven projection.
     reference = nn.Sequential(
         *(
-            nn.Linear(128, n, bias=False, dtype=torch.bfloat16, device=device)
-            for n in (128, 128, 128, 129)
+            nn.Linear(320, n, bias=False, dtype=torch.bfloat16, device=device)
+            for n in (512, 512, 512, 513)
         )
     )
     model = deepcopy(reference)
