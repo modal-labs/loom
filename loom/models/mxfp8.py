@@ -20,7 +20,7 @@ from .base import Model
 if TYPE_CHECKING:
     from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
-    from ..optimizer.adam import AdamW
+    from ..optimizer import Optimizer
 
 
 def configure_mxfp8_training(model: nn.Module, *, enabled: bool) -> None:
@@ -119,7 +119,7 @@ def _rank_major_gather(group: FSDPParamGroup) -> None:
     group._all_gather_output_fn = gather
 
 
-def _can_pack(p: Tensor, block_shape: tuple[int, int], optimizer: AdamW) -> bool:
+def _can_pack(p: Tensor, block_shape: tuple[int, int], optimizer: Optimizer) -> bool:
     # Only independent full tiles may be quantized on different ranks.
     if isinstance(p, DTensor):
         placement = p.placements[-1]
@@ -140,13 +140,9 @@ def _can_pack(p: Tensor, block_shape: tuple[int, int], optimizer: AdamW) -> bool
 def pack_training_weights(
     model: nn.Module,
     blocks: dict[Tensor, tuple[int, int]],
-    optimizer: torch.optim.Optimizer,
+    optimizer: Optimizer,
 ) -> None:
     """Replace trainable compute leaves once the exact FP32 owners are known."""
-    from ..optimizer.adam import AdamW
-
-    if not isinstance(optimizer, AdamW):
-        raise TypeError("Packed MXFP8 training requires Loom AdamW or MuonAdamW")
     groups = [
         group
         for module in model.modules()

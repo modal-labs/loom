@@ -16,6 +16,7 @@ from loom.engine import _FactoryShard
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.context import TokenLayout
 from loom.models.gpt_oss.model import GptOss
+from loom.optimizer import AdamW
 from loom.parallelism import ContextLayout
 from loom.train import (
     ActivationCheckpointing,
@@ -27,9 +28,7 @@ from loom_miles.forward import miles_forward, miles_logits, miles_microbatch
 
 
 def _trainer(model: nn.Module, group: dist.ProcessGroup | None = None) -> Trainer:
-    return Trainer._from_prepared(
-        model, torch.optim.AdamW(model.parameters()), context_group=group
-    )
+    return Trainer._from_prepared(model, AdamW(model.parameters()), context_group=group)
 
 
 @torch.no_grad()

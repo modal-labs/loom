@@ -23,14 +23,10 @@ from .block_scaled_tensor import _checkpoint_parts
 from .host_memory import host_writer
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
+from .optimizer import MuonAdamW, Optimizer, optimizer_state
 from .optimizer.accumulation import full_fine_tuning
-from .optimizer.adam import (
-    AdamW,
-    fresh_optimizer,
-    optimizer_state,
-    validate_checkpoint_optimizer,
-)
-from .optimizer.muon import MuonAdamW
+from .optimizer.adam import validate_checkpoint_optimizer
+from .optimizer.base import fresh_optimizer
 from .optimizer.sharding import OptimizerShard, buckets, gather_weights, local
 from .parallelism import expert_shards
 
@@ -55,7 +51,7 @@ class TrainingState:
     def _optimizer_template(self, *, moments: bool) -> torch.optim.Optimizer:
         # DCP calls state_dict() both to save and to allocate the destination of
         # a load. It otherwise runs a dummy step on a fresh optimizer.
-        if moments and isinstance(self.optimizer, AdamW):
+        if moments and isinstance(self.optimizer, Optimizer):
             # DCP reads pinned state directly, outside the CUDA streams.
             self.optimizer.synchronize_offload()
         shadow = fresh_optimizer(self.optimizer)
@@ -74,11 +70,11 @@ class TrainingState:
 
                 # Preserve the optimizer's sharding on load, including when
                 # the destination for every FP32 state tensor is on the host.
-                offload = isinstance(shadow, AdamW) and param in shadow.offloaded
-                master = isinstance(shadow, AdamW) and shadow.needs_master(param)
+                offload = isinstance(shadow, Optimizer) and param in shadow.offloaded
+                master = isinstance(shadow, Optimizer) and shadow.needs_master(param)
                 host_master = offload and shadow.offload_master
                 preserved_master = None
-                if isinstance(shadow, AdamW):
+                if isinstance(shadow, Optimizer):
                     preserved_master = shadow.preserved_masters.get(param)
                     param = shadow.state_parameter(param)
                 device = (
@@ -187,7 +183,7 @@ class TrainingState:
                 continue
             owner = value
             weight = value
-            if isinstance(self.optimizer, AdamW) and (
+            if isinstance(self.optimizer, Optimizer) and (
                 name in moments or value in self.optimizer.preserved_masters
             ):
                 owner = self.optimizer.state_parameter(value)
@@ -207,7 +203,7 @@ class TrainingState:
         self,
     ) -> Iterator[tuple[str, torch.Tensor, OptimizerShard | None, torch.Tensor | None]]:
         opt = self.optimizer
-        if not isinstance(opt, AdamW) or not full_fine_tuning(self.model):
+        if not isinstance(opt, Optimizer) or not full_fine_tuning(self.model):
             return
         trained = {p for group in opt.param_groups for p in group["params"]}
         shards = opt.shards or {}
@@ -250,7 +246,7 @@ class TrainingState:
     def model_state_dict(self) -> dict:
         """DCP destination for a weights-only load, with no Adam allocations."""
         weights = get_model_state_dict(self.model)
-        if isinstance(self.optimizer, AdamW) and self.optimizer.preserved_masters:
+        if isinstance(self.optimizer, Optimizer) and self.optimizer.preserved_masters:
             self.optimizer.synchronize_offload()
             for name, _, _, preserved in self._masters():
                 if preserved is not None:

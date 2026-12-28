@@ -13,7 +13,7 @@ from loom.models import build_model
 from loom.models.moe import ExpertBank
 from loom.models.qwen3_5.sparse import Qwen3_5Moe
 from loom.numerics import DType
-from loom.optimizer import AdamW, AdamWConfig, MuonAdamWConfig
+from loom.optimizer import AdamWConfig, MuonAdamWConfig
 from loom.optimizer.sharding import local
 from loom.parallelism import Parallelism
 from loom.parameter_policy import configure_parameter_numerics
@@ -138,7 +138,6 @@ def _worker(rank: int, store: str) -> None:
                 parallelism=Parallelism(num_gpus=2, fsdp=fsdp),
                 offload_optimizer_state=float(fsdp == 2),
             )
-            assert isinstance(opt, AdamW)
             pairs = list(zip(model.parameters(), reference.parameters(), strict=True))
             assert all(isinstance(local(p), BlockScaledTensor) for p, _ in pairs)
             x = torch.randn(147, width, device=device, dtype=torch.bfloat16)

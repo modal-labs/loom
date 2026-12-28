@@ -19,7 +19,7 @@ from . import IGNORE_INDEX
 from .kernels.attention.cp.layout import aligned_document_lengths, document_zigzag_spans
 from .kernels.rounding import RoundingKey, bind_rounding_seed, validate_sr_seed
 from .multimodal import ImageBatch, ImageFeatures
-from .optimizer.adam import AdamW
+from .optimizer import Optimizer
 from .optimizer.sharding import OptimizerShard, reduce_scatter_gradients
 from .parallelism import (
     ContextShard,
@@ -98,7 +98,7 @@ def _synchronize_local_gradients(
         # Keep a slot's bucket boundaries independent of its neighbors.
         replicated_grads, shard_grads, partitioned = [], [], []
         for parameter in params:
-            # AdamW skips globally inactive leaves. If any rank used this
+            # The optimizer skips globally inactive leaves. If any rank used this
             # parameter, an empty shard participates with a zero gradient.
             if not next(used):
                 continue
@@ -220,7 +220,7 @@ def _reduce_and_clip(
     replicas = _training_group(model)
     full = (
         optimizer
-        if isinstance(optimizer, AdamW) and optimizer.shards is not None
+        if isinstance(optimizer, Optimizer) and optimizer.shards is not None
         else None
     )
     shards = (full.shards if full is not None else None) or {}

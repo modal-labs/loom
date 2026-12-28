@@ -22,6 +22,7 @@ from loom.engine import (
 )
 from loom.kernels.attention._testing import reference_attention
 from loom.layers.head import chunked_target_logprobs
+from loom.optimizer import AdamW
 from loom.train import Trainer, TrainingConfig, temporary_update
 
 
@@ -206,7 +207,7 @@ def test_packed_candidates_restore_adapter_order(slots: tuple[int, int]) -> None
     with torch.no_grad():
         for p in params:
             p.normal_(std=0.03)
-    runner = Trainer._from_prepared(model, torch.optim.AdamW(params))
+    runner = Trainer._from_prepared(model, AdamW(params))
     ids = torch.arange(16).view(2, 8)
     targets = torch.stack((ids + 1, ids + 2), -1)
     targets[0, 2, 1] = IGNORE_INDEX
@@ -304,7 +305,7 @@ def test_actor_callbacks_control_objective_and_update() -> None:
     torch.manual_seed(10)
     model = nn.Embedding(8, 8)
     reference = deepcopy(model)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    optimizer = AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
     batches: list[dict] = [
         {"features": torch.randint(8, (2, 2)), "weight": -0.5, "uid": "a"},

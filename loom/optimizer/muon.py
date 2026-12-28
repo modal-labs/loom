@@ -12,7 +12,8 @@ from torch import Tensor, nn
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from ..hardware import training_gpu_family
-from .adam import AdamW
+from .adam import adamw_defaults, step_adamw
+from .base import Optimizer
 from .sharding import OptimizerShard, buckets
 
 
@@ -179,7 +180,7 @@ def _exchange(x: Tensor, group: dist.ProcessGroup) -> Tensor:
     return x
 
 
-class MuonAdamW(AdamW):
+class MuonAdamW(Optimizer):
     """Apply Muon to hidden matrices and AdamW to other full fine-tuning groups.
 
     Use MuonAdamWConfig.build to partition a model into these groups. Both
@@ -200,10 +201,9 @@ class MuonAdamW(AdamW):
             raise ValueError("Expected parameter groups from MuonAdamWConfig.build")
         super().__init__(
             groups,
-            lr=lr,
-            weight_decay=weight_decay,
-            fused=fused,
-            foreach=False,
+            adamw_defaults(
+                lr=lr, weight_decay=weight_decay, fused=fused, foreach=False
+            ),
             offload_optimizer_state=offload_optimizer_state,
             shards=shards,
         )
@@ -225,7 +225,7 @@ class MuonAdamW(AdamW):
         stage: Callable[[str], list[Tensor]],
     ) -> None:
         if not group["muon"]:
-            return super()._step_group(group, params, weights, grads, steps, stage)
+            return step_adamw(self, group, params, weights, grads, steps, stage)
 
         if self.gradient_multiplier is not None:
             torch._foreach_mul_(grads, self.gradient_multiplier)

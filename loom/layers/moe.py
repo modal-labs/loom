@@ -194,11 +194,13 @@ def build_moe_plan(
     For EP, pass both a process group and a peer workspace. Every peer must
     prepare the same capacity and use the plan in the same order. Independent
     concurrent forwards require separate workspaces. Local execution infers
-    expert shapes from the current tensors.
+    expert shapes from the current tensors. Compatible layers can share the
+    plan. Close it on every rank after the last backward pass.
 
     The GEMM activation format defaults to the weight format. Omit both
     for BF16 tensors or to infer the formats from prepared frozen weights.
     Set weight_format=DType.MXFP8 to train with dense or packed tensors.
+    For W4A8, pass weight_format=DType.MXFP4 and activation_format=DType.MXFP8.
     Built-in CUDA kernels save post-LoRA gate/up in MXFP8 by default. Choose
     BF16 for uncompressed replay or None for ordinary autograd. Set
     checkpointed_fp4 for FP4 models that checkpoint the whole layer and
