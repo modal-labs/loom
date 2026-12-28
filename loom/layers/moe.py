@@ -21,7 +21,10 @@ from ..kernels.moe.routing.rows import (
     ExpertOutputNorm,
     ExpertRoutes,
 )
-from ..kernels.moe.weights.blockscaled import NativePeerWeight
+from ..kernels.moe.weights.blockscaled import (
+    NativePeerWeight,
+    validate_activation_format,
+)
 from ..numerics import DType
 from .adapter_routing import expert_batch
 from .linear import linear_flops, project_lora_a
@@ -142,12 +145,17 @@ class MoEPlan:
 
     group: dist.ProcessGroup | None
     activation: MoEActivation
-    compute: DType | None
+    weight_format: DType | None
+    activation_format: DType | None
     save_preactivation: DType | None
     _local_mlp: Callable[..., Tensor] | None = None
     _backend: str = "cute"
     _peer: NativePeerPlan | None = None
     _replicas: ReplicaPool | None = None
+
+    @property
+    def operand_formats(self) -> tuple[DType | None, DType | None]:
+        return self.weight_format, self.activation_format
 
     @property
     def backend(self) -> str:
@@ -174,7 +182,8 @@ def build_moe_plan(
     *,
     group: dist.ProcessGroup | None = None,
     activation: str | MoEActivation = MoEActivation.SWIGLU,
-    compute: DType | None = None,
+    weight_format: DType | None = None,
+    activation_format: DType | None = None,
     save_preactivation: DType | None = DType.MXFP8,
     backend: str = "auto",
     peer: MoEWorkspace | None = None,
@@ -187,8 +196,9 @@ def build_moe_plan(
     concurrent forwards require separate workspaces. Local execution infers
     expert shapes from the current tensors.
 
-    By default, use BF16 for tensors and the prepared format for native
-    frozen weights. Set compute=MXFP8 to train with dense or packed tensors.
+    The GEMM activation format defaults to the weight format. Omit both
+    for BF16 tensors or to infer the formats from prepared frozen weights.
+    Set weight_format=DType.MXFP8 to train with dense or packed tensors.
     Built-in CUDA kernels save post-LoRA gate/up in MXFP8 by default. Choose
     BF16 for uncompressed replay or None for ordinary autograd. Set
     checkpointed_fp4 for FP4 models that checkpoint the whole layer and
@@ -196,10 +206,16 @@ def build_moe_plan(
     """
     device = torch.device(device)
     activation = MoEActivation(activation)
-    if compute is not None:
-        compute = DType(compute)
-        if compute not in (DType.BF16, DType.MXFP8, DType.MXFP4, DType.NVFP4):
-            raise ValueError(f"unsupported expert compute precision: {compute}")
+    if weight_format is not None:
+        weight_format = DType(weight_format)
+        if weight_format not in (DType.BF16, DType.MXFP8, DType.MXFP4, DType.NVFP4):
+            raise ValueError(f"unsupported expert weight format: {weight_format}")
+        activation_format = (
+            DType(activation_format) if activation_format is not None else weight_format
+        )
+        validate_activation_format(weight_format, activation_format)
+    elif activation_format is not None:
+        raise ValueError("activation_format requires weight_format")
     if save_preactivation not in (DType.MXFP8, DType.BF16, None):
         raise ValueError("saved gate/up preactivations require BF16 or MXFP8")
     if group is not None and group.size() == 1:
@@ -215,7 +231,7 @@ def build_moe_plan(
         if group is None or backend == "torch":
             raise ValueError("peer routing requires CuTe and an EP group")
         peer_plan, replicas = peer._prepare(device, group)
-        if checkpointed_fp4 and compute == DType.MXFP4 and peer.lora_rank:
+        if checkpointed_fp4 and weight_format == DType.MXFP4 and peer.lora_rank:
             # A layer replay can save the post-LoRA preactivation in BF16
             # instead of both wide LoRA deltas and the activation output.
             save_preactivation = DType.BF16
@@ -233,7 +249,8 @@ def build_moe_plan(
     return MoEPlan(
         group=group,
         activation=activation,
-        compute=compute,
+        weight_format=weight_format,
+        activation_format=activation_format,
         save_preactivation=save_preactivation,
         _local_mlp=local_mlp,
         _backend=backend,
@@ -255,7 +272,7 @@ def run_moe(
     lora: tuple[Tensor, ...] | None = None,
     output_norm: ExpertOutputNorm | None = None,
     adapter_slots: Tensor | None = None,
-    grad_keys: MoEGradKeys = (None, None),
+    grad_keys: MoEGradKeys = MoEGradKeys(),
 ) -> Tensor:
     """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
@@ -270,32 +287,36 @@ def run_moe(
     omitting gate for squared ReLU. For mixed LoRA, stack each factor on its
     leading adapter axis and pass a nondecreasing slot ID per source token.
     Optional output_norm applies RMSNorm with [E,H] scales before mixing.
-    For MXFP8 training, grad_keys=(gate_key, down_key) enables stochastic
-    gradient rounding per projection. A None key selects nearest rounding.
+    For MXFP8 training, supply a separate key in MoEGradKeys for each
+    projection that uses stochastic rounding. Missing keys select nearest rounding.
     """
     mlp = plan._local_mlp
     if mlp is None:
         raise RuntimeError("MoE plan is closed")
     # Prepared frozen banks already carry the arithmetic and rounding sites.
-    native = gate_up.weight_format if isinstance(gate_up, NativePeerWeight) else None
-    if native != (down.weight_format if isinstance(down, NativePeerWeight) else None):
+    native = gate_up.operand_formats if isinstance(gate_up, NativePeerWeight) else None
+    if native != (down.operand_formats if isinstance(down, NativePeerWeight) else None):
         raise ValueError("both expert banks must use the same native block-scaled path")
-    mx_training = plan.compute == DType.MXFP8 and native is None
+    mx_training = plan.weight_format == DType.MXFP8 and native is None
     if mx_training:
         if not isinstance(gate_up, Tensor) or not isinstance(down, Tensor):
             raise ValueError("MXFP8 training requires two tensor weights")
     else:
-        grad_keys = (None, None)
-        arithmetic = native or DType.BF16
-        if plan.compute is not None and plan.compute != arithmetic:
+        grad_keys = MoEGradKeys()
+        formats = native or (DType.BF16, DType.BF16)
+        if plan.weight_format is not None and plan.operand_formats != formats:
+            weight, activation = formats
             raise ValueError(
-                f"MoE plan expects {plan.compute}, received {arithmetic} operands"
+                f"MoE plan expects {plan.weight_format} weights and {plan.activation_format} activations, "
+                f"received {weight} weights and {activation} activations"
             )
         if any(
             isinstance(w, BlockScaledTensor) and w.requires_grad
             for w in (gate_up, down)
         ):
-            raise ValueError("trainable packed experts require compute=DType.MXFP8")
+            raise ValueError(
+                "trainable packed experts require weight_format=DType.MXFP8"
+            )
     if lora is not None:
         if len(lora) != (6 if plan.activation.gated else 4):
             raise ValueError("Expected an A/B pair for each expert projection")
@@ -401,7 +422,7 @@ def run_moe(
         lora=lora,
         adapter_slots=adapter_slots,
         plan=view,
-        compute=plan.compute,
+        weight_format=plan.weight_format,
         grad_keys=grad_keys,
         placement=placement,
         activation=plan.activation,
@@ -463,7 +484,7 @@ def _grouped_routes(
         gate_up_bias=gate_up_bias,
         down_bias=down_bias,
         activation=plan.activation,
-        compute=plan.compute,
+        weight_format=plan.weight_format,
         save_preactivation=save,
         lora=lora,
         shared_reduced=local_a,

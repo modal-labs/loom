@@ -10,12 +10,11 @@ from torch import Tensor
 from torch.distributed._functional_collectives import wait_tensor
 
 from loom.layers.moe import MoEPlan, run_moe
+from loom.layers.moe_config import MoEGradKeys
 
 from .routing.rows import CombineRows, DispatchRows, ExpertOutputNorm
 
 if TYPE_CHECKING:
-    from loom.layers.moe_config import MoEGradKeys
-
     from .cute_mlp import ExpertWeight
 
 
@@ -33,7 +32,7 @@ def reference_moe(
     output_norm: ExpertOutputNorm | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
-    grad_keys: MoEGradKeys = (None, None),
+    grad_keys: MoEGradKeys = MoEGradKeys(),
 ) -> Tensor:
     """Send each route to its owner, run a local MoE, then combine at the source."""
     assert plan.group is None

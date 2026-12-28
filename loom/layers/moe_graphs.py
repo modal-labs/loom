@@ -325,7 +325,7 @@ class MoEGraphs:
         self.active = False
         self.index = 0
         self.plan: MoEPlan | None = None
-        self.compute: DType | None = None
+        self.operand_formats: tuple[DType | None, DType | None] = (None, None)
         self.generation = 0
         self.replica_buffers: tuple[object, ...] = ()
         self.recomputing = False
@@ -355,14 +355,14 @@ class MoEGraphs:
         generation = plan._replicas.generation if plan._replicas is not None else 0
         if (
             self.plan is None
-            or self.compute != plan.compute
+            or self.operand_formats != plan.operand_formats
             or (plan.uses_peer and self.plan is not plan)
             or self.generation != generation
         ):
             self.close()
             self.generation = generation
             self.plan = plan
-            self.compute = plan.compute
+            self.operand_formats = plan.operand_formats
 
     def _factors(self, lora: tuple[Tensor, ...]) -> _Factors:
         # The variable bank is copied into each forward's tape. Fixed factors
@@ -411,8 +411,8 @@ class MoEGraphs:
                 self.capture.max_rows.fill_(maximum * self.topk)
         if self.plan is not plan and plan.group is not None:
             raise RuntimeError("MoE replay requires one peer workspace")
-        if self.compute != plan.compute:
-            raise RuntimeError("MoE replay requires a consistent compute precision")
+        if self.operand_formats != plan.operand_formats:
+            raise RuntimeError("MoE replay requires consistent operand formats")
         self.index += 1
         # Whole-layer checkpointing can also rebuild packed scales per call.
         if self.staging is None and (

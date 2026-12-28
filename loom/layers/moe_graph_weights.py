@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -13,13 +13,13 @@ from torch import Tensor
 from ..kernels.moe.torch_mlp import ReloadableWeight
 from ..kernels.moe.weights.blockscaled import NativePeerWeight
 from ..kernels.moe.weights.fp8_block import FP8BlockWeight
+from .moe_config import MoEGradKeys
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
     from ..kernels.moe.cute_mlp import ExpertWeight
     from ..kernels.moe.routing.rows import ExpertOutputNorm
-    from .moe_config import MoEGradKeys
 
 
 def _same_operand(a: ExpertWeight, b: ExpertWeight) -> bool:
@@ -57,7 +57,7 @@ class ExpertWeights:
     gate_up_bias: Tensor | None
     down_bias: Tensor | None
     output_norm: ExpertOutputNorm | None = None
-    grad_keys: MoEGradKeys = (None, None)
+    grad_keys: MoEGradKeys = MoEGradKeys()
 
     @property
     def norm_eps(self) -> float | None:
@@ -97,7 +97,9 @@ class ExpertWeights:
         )
 
     def matches(self, other: ExpertWeights, *, staged: bool = False) -> bool:
-        for a, b in zip(self.grad_keys, other.grad_keys, strict=True):
+        for site in fields(MoEGradKeys):
+            a = getattr(self.grad_keys, site.name)
+            b = getattr(other.grad_keys, site.name)
             if a is not b and (a is None or not a.same_site(b)):
                 return False
         if self.norm_eps != other.norm_eps:
@@ -160,7 +162,7 @@ def _copy_bank(dst: ExpertWeight, src: ExpertWeight) -> None:
     elif (
         isinstance(dst, NativePeerWeight)
         and isinstance(src, NativePeerWeight)
-        and src.weight_format == dst.weight_format
+        and src.operand_formats == dst.operand_formats
     ):
         dst.forward_operand.qdata.copy_(src.forward_operand.qdata)
         dst.forward_operand.scale.copy_(src.forward_operand.scale)
@@ -193,7 +195,7 @@ class ExpertStaging:
         def bind(buf: ExpertWeight, bank: ExpertWeight) -> ExpertWeight:
             if isinstance(buf, NativePeerWeight):
                 assert isinstance(bank, NativePeerWeight)
-                assert bank.weight_format == buf.weight_format
+                assert bank.operand_formats == buf.operand_formats
                 return replace(
                     bank,
                     forward_operand=buf.forward_operand,

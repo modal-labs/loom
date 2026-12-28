@@ -259,26 +259,27 @@ class ExpertBank(BlockScaledModule):
     def projection_grad_keys(self, visit: int) -> MoEGradKeys:
         key = self.grad_key
         if key is None:
-            return None, None
+            return MoEGradKeys()
         if visit and self.repeat_grad_keys:
             key = self.repeat_grad_keys[visit - 1]
-        gate, down = key.site("gate_up_proj"), key.site("down_proj")
+        gate_up, down = key.site("gate_up_proj"), key.site("down_proj")
         if visit and not self.repeat_grad_keys:
-            return gate.site("repeat"), down.site("repeat")
-        return gate, down
+            gate_up, down = gate_up.site("repeat"), down.site("repeat")
+        return MoEGradKeys(gate_up=gate_up, down=down)
 
     @property
-    def compute(self) -> DType:
+    def operand_formats(self) -> tuple[DType, DType]:
         # The CPU reference always decodes MXFP4 checkpoints.
         if self.weight_format == DType.MXFP4 and self.down_proj.device.type == "cpu":
-            return DType.BF16
-        return self.forward_dtype
+            return DType.BF16, DType.BF16
+        return self.forward_dtype, self.activation_format
 
     def operands(
         self, pass_index: int = 0
     ) -> tuple[cute_mlp.ExpertWeight, cute_mlp.ExpertWeight]:
         if self.weight_format.is_block_scaled:
-            if self.compute == DType.BF16:
+            weight_format, _ = self.operand_formats
+            if weight_format == DType.BF16:
                 return decoded_operands(self)
             return self.native.get(self, pass_index)
         return self.gate_up_proj, self.down_proj
@@ -339,10 +340,12 @@ class ExpertBank(BlockScaledModule):
                 raise RuntimeError(
                     "reserve the peer workspace before using sharded experts"
                 )
+            weight_format, activation_format = self.operand_formats
             plan = build_moe_plan(
                 x.device,
                 activation=self.activation,
-                compute=self.compute,
+                weight_format=weight_format,
+                activation_format=activation_format,
                 backend=self.local_backend(),
                 save_preactivation=None,
             )
@@ -361,7 +364,7 @@ class ExpertBank(BlockScaledModule):
             indices,
             scores,
             *self.operands(pass_index),
-            grad_keys=(None, None)
+            grad_keys=MoEGradKeys()
             if self.weight_format.is_block_scaled
             else self.projection_grad_keys(pass_index),
             gate_up_bias=self.gate_up_proj_bias,
@@ -604,11 +607,15 @@ class RoutedModel(Model):
         bank = banks[0]
         group = self.expert_parallel.group if self.expert_parallel is not None else None
         # Mixed native formats can share one plan and peer workspace.
-        formats = {b.compute for b in banks}
+        formats = {b.operand_formats for b in banks}
+        weight_format, activation_format = (
+            bank.operand_formats if len(formats) == 1 else (None, None)
+        )
         plan = build_moe_plan(
             bank.down_proj.device,
             group=group,
-            compute=bank.compute if len(formats) == 1 else None,
+            weight_format=weight_format,
+            activation_format=activation_format,
             backend=bank.local_backend() if peer is None else "auto",
             activation=bank.activation,
             save_preactivation=self._save_preactivation,
@@ -691,14 +698,16 @@ class RoutedModel(Model):
         trainable = first.down_proj.requires_grad
         if first.weight_format.is_block_scaled or first.forward_dtype.is_block_scaled:
             forward = formats(b.forward_dtype for b in banks)
+            activation = formats(b.activation_format for b in banks)
             backward = formats(b.backward_dtype for b in banks)
         else:
-            forward = backward = DType.from_torch(first.down_proj.dtype)
-        metrics: dict[str, object] = {
+            forward = activation = backward = DType.from_torch(first.down_proj.dtype)
+        return {
             "resident_dtype": formats(storage(w) for w in weights),
             "resident_projection_bytes": resident_projection_bytes(*banks),
             "logical_projection_elements": degree * sum(w.numel() for w in weights),
             "forward_arithmetic": forward,
+            "forward_activation_dtype": activation,
             "input_gradient_arithmetic": backward,
             "weight_gradient_arithmetic": forward if trainable else None,
             "experts_per_rank": first.num_experts,
@@ -710,31 +719,6 @@ class RoutedModel(Model):
                 for p in b.expert_lora.parameters()
             ),
         }
-        packed = first.weight_format.is_block_scaled
-        native = first.forward_dtype.is_block_scaled
-        if packed:
-            metrics["forward_activation_dtype"] = formats(
-                b.activation_format for b in banks
-            )
-            metrics["weight_decode"] = (
-                "native_blockscaled_mma" if native else "temporary_bf16_projection"
-            )
-
-        backend = first.moe_plan.backend if first.moe_plan else "torch"
-        family = training_gpu_family(first.down_proj.device)
-        if ep is not None and family == "hopper":
-            backend = "hopper_peer_transient_bf16" if packed else "hopper_peer_bf16"
-        elif native:
-            backend = "cute_blockscaled_grouped_mm"
-        elif packed:
-            if backend == "cute":
-                backend = "cute_transient_bf16_grouped_mm"
-            elif family == "hopper":
-                backend = "hopper_transient_bf16"
-            else:
-                backend = "torch_transient_bf16"
-        metrics["projection_backend"] = backend
-        return metrics
 
 
 @torch.no_grad()

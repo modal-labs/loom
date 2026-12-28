@@ -243,8 +243,8 @@ def routed_mlp(
     down: ExpertWeight,
     *,
     routes: ExpertRoutes | None = None,
-    compute: DType | None = None,
-    grad_keys: MoEGradKeys = (None, None),
+    weight_format: DType | None = None,
+    grad_keys: MoEGradKeys = MoEGradKeys(),
     adapter_ends: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
     shared_reduced: Tensor | None = None,
@@ -285,7 +285,7 @@ def routed_mlp(
     if rows.ndim != 2 or rows.dtype != torch.bfloat16 or not rows.is_cuda:
         raise ValueError("routed_mlp requires a 2D CUDA BF16 input")
     peer = routes.peer if routes is not None else None
-    mx_training = compute == DType.MXFP8 and isinstance(gate_up, Tensor)
+    mx_training = weight_format == DType.MXFP8 and isinstance(gate_up, Tensor)
     peer_projection = peer is not None and not mx_training
     if not peer_projection and torch.cuda.get_device_capability(rows.device)[0] != 10:
         raise ValueError("routed_mlp requires a Blackwell SM100/SM103 GPU")
@@ -336,9 +336,8 @@ def routed_mlp(
             or not isinstance(down, Tensor)
         ):
             raise ValueError("MXFP8 training requires two tensor weights without LoRA")
-        gate_key, down_key = grad_keys
-        mx_gate = MXFP8ProjectionState(gate_up, gate_key, replicas)
-        mx_down = MXFP8ProjectionState(down, down_key, replicas)
+        mx_gate = MXFP8ProjectionState(gate_up, grad_keys.gate_up, replicas)
+        mx_down = MXFP8ProjectionState(down, grad_keys.down, replicas)
     if shared_reduced is not None and lora is None:
         raise ValueError("shared_reduced requires LoRA factors")
     if lora is not None and peer is None:

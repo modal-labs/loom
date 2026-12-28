@@ -11,6 +11,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from ...block_scaled_tensor import BlockScaledTensor
+from ...layers.moe_config import MoEGradKeys
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
 from .capture import project_down_lora
@@ -31,7 +32,7 @@ class ReloadableWeight:
 
 
 if TYPE_CHECKING:
-    from ...layers.moe_config import MoEGradKeys
+    from ..rounding import RoundingKey
     from .cute_mlp import ExpertWeight
     from .weights.fp8_block import FP8BlockWeight
 
@@ -168,8 +169,8 @@ def torch_mlp(
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
-    compute: DType | None = None,
-    grad_keys: MoEGradKeys = (None, None),
+    weight_format: DType | None = None,
+    grad_keys: MoEGradKeys = MoEGradKeys(),
 ) -> Tensor:
     from ..grouped_linear import grouped_linear, shared_adapter_linear
 
@@ -184,16 +185,14 @@ def torch_mlp(
             counts, output_size=x.size(0)
         )
 
-    def project(rows: Tensor, weight: ExpertWeight, index: int) -> Tensor:
-        if compute != DType.MXFP8 or not isinstance(weight, Tensor):
+    def project(rows: Tensor, weight: ExpertWeight, key: RoundingKey | None) -> Tensor:
+        if weight_format != DType.MXFP8 or not isinstance(weight, Tensor):
             return _reference_projection(rows, weight, ends)
         from .weights.mxfp8_training import mxfp8_project
 
-        return mxfp8_project(
-            rows, weight, F.pad(ends, (1, 0)), grad_key=grad_keys[index]
-        )
+        return mxfp8_project(rows, weight, F.pad(ends, (1, 0)), grad_key=key)
 
-    gu = project(x, gate_up, 0)
+    gu = project(x, gate_up, grad_keys.gate_up)
     if gate_up_bias is not None:
         gu = gu + _bias_rows(gate_up_bias, ids).to(gu.dtype)
     deltas = da = None
@@ -210,7 +209,7 @@ def torch_mlp(
         )
     else:
         act = _activation(gu, *(deltas or (None, None)), activation)
-    y = project(act, down, 1)
+    y = project(act, down, grad_keys.down)
     if down_bias is not None:
         y = y + _bias_rows(down_bias, ids).to(y.dtype)
     if da is not None:

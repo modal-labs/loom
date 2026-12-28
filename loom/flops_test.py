@@ -122,7 +122,6 @@ def test_packed_reference_metadata() -> None:
         )
     model.configure_training(TrainingConfig())
     assert model.backbone.layers[0].mlp.experts.forward.__func__ is ExpertBank.forward
-    assert (
-        model.expert_precision(pretrained=True)["weight_decode"]
-        == "temporary_bf16_projection"
-    )
+    precision = model.expert_precision(pretrained=True)
+    assert precision["resident_dtype"] == "mxfp4"
+    assert precision["forward_arithmetic"] == "bf16"

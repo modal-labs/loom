@@ -207,12 +207,12 @@ class BlockScaledTensor(Tensor):
         return _infer_layout(self.format, self.blocks, self.scales)[1]
 
     @property
-    def is_tiled_mxfp8(self) -> bool:
+    def is_mxfp8_2d(self) -> bool:
         return self.format == DType.MXFP8 and self.block_shape == (32, 32)
 
     def gemm_scales(self, *, transpose: bool = False) -> Tensor:
         """Expand one shared scale per tile into CUTLASS's 32×4×4 layout."""
-        if not self.is_tiled_mxfp8:
+        if not self.is_mxfp8_2d:
             raise ValueError("training GEMMs require 32×32 MXFP8 blocks")
         scales = self.scales.mT if transpose else self.scales
         n, k = scales.shape[-2:]
@@ -326,7 +326,7 @@ class BlockScaledTensor(Tensor):
 
     # PyTorch accepts requires_grad= at runtime, but its stub names it mode.
     def requires_grad_(self, requires_grad: bool = True) -> Self:  # ty: ignore[lost-keyword-for-regular-parameter]
-        if requires_grad and not self.is_tiled_mxfp8:
+        if requires_grad and not self.is_mxfp8_2d:
             raise ValueError("only 32×32 MXFP8 weights support gradients")
         super().requires_grad_(requires_grad)
         if requires_grad:
@@ -391,7 +391,7 @@ class BlockScaledTensor(Tensor):
                 isinstance(x, cls)
                 and not isinstance(y, cls)
                 and y.dtype in _DENSE
-                and x.is_tiled_mxfp8
+                and x.is_mxfp8_2d
             ):
                 # Optimizer and checkpoint updates can target detached shard views.
                 y = y.to(
@@ -416,7 +416,7 @@ class BlockScaledTensor(Tensor):
             return x
         if func in (aten.split.Tensor, aten.split_with_sizes.default):
             dim = (rest[1] if len(rest) > 1 else 0) % x.ndim
-            if dim == x.ndim - 1 and not x.is_tiled_mxfp8:
+            if dim == x.ndim - 1 and not x.is_mxfp8_2d:
                 raise ValueError("shard block-scaled weights across matrices or rows")
             # Let ATen validate the sections, then reuse the aligned slice path.
             shards = []
@@ -428,7 +428,7 @@ class BlockScaledTensor(Tensor):
             return shards
         if func in (aten.slice.Tensor, aten.select.int):
             dim = (rest[0] if rest else 0) % x.ndim
-            if dim == x.ndim - 1 and not x.is_tiled_mxfp8:
+            if dim == x.ndim - 1 and not x.is_mxfp8_2d:
                 raise ValueError("shard block-scaled weights across matrices or rows")
             if func == aten.select.int and (dim != 0 or x.ndim != 3):
                 raise ValueError("select an entire block-scaled matrix")

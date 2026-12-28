@@ -14,10 +14,19 @@ from loom.numerics import DType
 from .._testing import reference_moe
 
 
+def test_activation_format_requires_weight_format() -> None:
+    with pytest.raises(ValueError, match="activation_format requires weight_format"):
+        build_moe_plan("cpu", activation_format=DType.MXFP8)
+
+
 @pytest.mark.parametrize(
     "weight,invalid", [(DType.MXFP4, DType.NVFP4), (DType.NVFP4, DType.MXFP8)]
 )
 def test_fp4_activation_formats(weight: DType, invalid: DType) -> None:
+    plan = build_moe_plan("cpu", weight_format=weight)
+    assert plan.activation_format == plan.weight_format == weight
+    with pytest.raises(ValueError, match=f"do not support {invalid}"):
+        build_moe_plan("cpu", weight_format=weight, activation_format=invalid)
     with torch.device("meta"):
         assert ExpertBank(128, 128, 2, weight_format=weight).activation_format == weight
         with pytest.raises(ValueError, match=f"do not support {invalid}"):
@@ -80,6 +89,11 @@ def test_mxfp4_experts_with_mxfp8_inputs() -> None:
         scores = torch.rand(ids.shape)
     y = bank(x, ids, scores)
     assert torch.equal(y[:13], bank(x[:13], ids[:13], scores[:13]))
+    w4a4 = build_moe_plan(
+        x.device, weight_format=DType.MXFP4, activation=bank.activation
+    )
+    with pytest.raises(ValueError, match="MoE plan expects"):
+        run_moe(w4a4, x, ids, scores, *bank.operands())
     # A4 inputs have appreciably more error than A8 at these scales.
     weights = []
     for w in (bank.gate_up_proj, bank.down_proj):
@@ -113,7 +127,8 @@ def _ep_worker(rank: int, store: str) -> None:
     peer = build_moe_plan(
         device,
         group=group,
-        compute=DType.MXFP4,
+        weight_format=DType.MXFP4,
+        activation_format=DType.MXFP8,
         activation=bank.activation,
         peer=workspace,
     )
