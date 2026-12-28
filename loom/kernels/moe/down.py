@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -34,9 +33,8 @@ from .peer.nvlink import (
 from .peer.projection import PackedRows, project, scatter
 from .routing.gather import gather_sum
 from .routing.rows import CombineRows, ExpertOutputNorm, ExpertRoutes
-from .torch_mlp import ReloadableWeight, is_native_weight, split_weight
+from .torch_mlp import ReloadableWeight, split_weight
 from .weights.blockscaled import NativePeerWeight
-from .weights.mxfp8_training import MXFP8ProjectionState, MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
@@ -47,6 +45,7 @@ if TYPE_CHECKING:
     from .peer.native import NativePeerPlan
     from .peer.nvlink import PeerPlan
     from .torch_mlp import DecodableWeight
+    from .weights.mxfp8_training import MXFP8ProjectionState
 
 
 def _replay_down(
@@ -74,8 +73,6 @@ def _replay_down(
         # A frozen gated expert can reuse its packed input. With LoRA we also
         # need the activation replay path that saved the post-adapter values.
         return activation.gated and (lora is None or gate.preactivation is not None)
-    if isinstance(down, MXFP8TrainingWeight):
-        return narrow and peer.checkpoint_routes
     return narrow and (
         isinstance(down, ReloadableWeight)
         or (
@@ -100,28 +97,6 @@ class _DownLoRA(NamedTuple):
         if self.b.ndim == 2:
             return low, project_down_lora(low, self.b)
         return low, shared_adapter_linear(low, self.b, self.cu)
-
-
-def _project_rows(
-    x: Tensor,
-    bank: ExpertWeight,
-    cu: Tensor,
-    adapter: _DownLoRA | None,
-    bias: Tensor | None,
-    config: GemmConfig | None,
-    expert_ids: Tensor | None,
-) -> Tensor:
-    """Project in expert order, fusing a single LoRA residual into a dense GEMM."""
-    residual = None
-    if adapter is not None:
-        _, residual = adapter.project(x)
-        if adapter.b.ndim == 2 and bias is None and not is_native_weight(bank):
-            return _ExpertProjection.apply(x, bank, cu, config, residual)
-    out = _project_bank(x, bank, cu, config)
-    if bias is not None:
-        assert expert_ids is not None
-        out = _add_expert_bias(out, bias, expert_ids, cu)
-    return out if residual is None else out + residual
 
 
 class _CombinePeerCtx(FunctionCtx[Tensor, Tensor, Tensor]):
@@ -171,6 +146,7 @@ def project_down(
     lora: ExpertLoRA | None,
     bias: Tensor | None,
     output_norm: ExpertOutputNorm | None = None,
+    mx: MXFP8ProjectionState | None = None,
     config: GemmConfig | None = None,
     expert_ids: Tensor | None = None,
 ) -> Tensor:
@@ -206,12 +182,8 @@ def project_down(
                 down_b = down_b.detach().to(act.dtype)
             offsets = adapter.cu if adapter is not None else None
             saved = reduced, down_b, offsets, operand
-        mx = None
-        if isinstance(down, MXFP8TrainingWeight):
-            mx = MXFP8ProjectionState(down)
-            down = down.master
-            if bias is not None:
-                bias = bias.to(act.dtype).contiguous()
+        if mx is not None and bias is not None:
+            bias = bias.to(act.dtype).contiguous()
         return PeerDown.apply(
             act,
             residual,
@@ -227,7 +199,26 @@ def project_down(
         )
 
     def project_local(x: Tensor, bank: ExpertWeight) -> Tensor:
-        out = _project_rows(x, bank, cu, adapter, bias, config, expert_ids)
+        residual = adapter.project(x)[1] if adapter is not None else None
+        if mx is not None:
+            assert isinstance(bank, Tensor)
+            out = mx.project(x, bank, cu)
+        elif (
+            adapter is not None
+            and adapter.b.ndim == 2
+            and bias is None
+            and not isinstance(bank, NativePeerWeight)
+        ):
+            # Fuse the single-adapter residual into a dense GEMM.
+            out = _ExpertProjection.apply(x, bank, cu, config, residual)
+            residual = None
+        else:
+            out = _project_bank(x, bank, cu, config)
+        if bias is not None:
+            assert expert_ids is not None
+            out = _add_expert_bias(out, bias, expert_ids, cu)
+        if residual is not None:
+            out = out + residual
         return output_norm(out, cu[1:]) if output_norm is not None else out
 
     if routes is None:
@@ -238,20 +229,12 @@ def project_down(
     # Pass trainable weights through checkpoint for saved-tensor hooks. A
     # borrowed FSDP all-gather must instead be reloaded during recomputation.
     weight: ExpertWeight | None = down
-    wrap = reload = None
-    if replay and isinstance(down, MXFP8TrainingWeight):
-        weight = down.master
-        wrap = partial(
-            MXFP8TrainingWeight, grad_key=down.grad_key, replicas=down.replicas
-        )
-    elif replay and isinstance(down, NativePeerWeight) and down.reload is not None:
+    reload = None
+    if replay and isinstance(down, NativePeerWeight) and down.reload is not None:
         weight, reload = None, down.reload
 
     def project_and_combine(x: Tensor, bank: ExpertWeight | None) -> Tensor:
-        if wrap is not None:
-            assert isinstance(bank, Tensor)
-            bank = wrap(bank)
-        elif bank is None:
+        if bank is None:
             assert reload is not None
             bank = borrowed if borrowed is not None else reload()
 

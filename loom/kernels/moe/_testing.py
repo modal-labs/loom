@@ -15,6 +15,7 @@ from .routing.rows import CombineRows, DispatchRows, ExpertOutputNorm
 
 if TYPE_CHECKING:
     from .cute_mlp import ExpertWeight
+    from .weights.mxfp8_training import MXFP8GradKeys
 
 
 def reference_moe(
@@ -31,6 +32,7 @@ def reference_moe(
     output_norm: ExpertOutputNorm | None = None,
     lora: tuple[Tensor, ...] | None = None,
     adapter_slots: Tensor | None = None,
+    mxfp8_grad_keys: MXFP8GradKeys | None = None,
 ) -> Tensor:
     """Send each route to its owner, run a local MoE, then combine at the source."""
     assert plan.group is None
@@ -77,15 +79,16 @@ def reference_moe(
             output_norm=output_norm,
             lora=lora,
             adapter_slots=slots,
+            mxfp8_grad_keys=mxfp8_grad_keys,
         )
     else:
         # No GEMM on an idle owner, but keep its zero gradients and dispatch edge.
-        y = rows
+        from .torch_mlp import empty_expert_output
+
         norm_weight = output_norm.weight if output_norm is not None else None
-        banks = gate_up, down, gate_up_bias, down_bias, norm_weight
-        for param in (*banks, *(lora or ())):
-            if isinstance(param, Tensor) and param.requires_grad:
-                y = y + param[:0].sum().to(rows.dtype)
+        y = empty_expert_output(
+            rows, gate_up, down, gate_up_bias, down_bias, norm_weight, *(lora or ())
+        )
 
     if adapter_slots is not None:
         y = y[by_slot.argsort()]

@@ -280,15 +280,7 @@ class ExpertBank(BlockScaledModule):
             ):
                 return decoded_operands(self)
             return self.native.get(self, pass_index)
-        if not self.mxfp8_training:
-            return self.gate_up_proj, self.down_proj
-        from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-
-        gate, down = self.projection_grad_keys(pass_index)
-        return (
-            MXFP8TrainingWeight(self.gate_up_proj, grad_key=gate),
-            MXFP8TrainingWeight(self.down_proj, grad_key=down),
-        )
+        return self.gate_up_proj, self.down_proj
 
     def local_backend(self) -> str:
         weight = self.down_proj
@@ -367,6 +359,9 @@ class ExpertBank(BlockScaledModule):
             indices,
             scores,
             *self.operands(pass_index),
+            mxfp8_grad_keys=self.projection_grad_keys(pass_index)
+            if self.mxfp8_training
+            else None,
             gate_up_bias=self.gate_up_proj_bias,
             down_bias=self.down_proj_bias,
             output_norm=norm,

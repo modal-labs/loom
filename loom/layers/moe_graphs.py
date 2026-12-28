@@ -23,6 +23,7 @@ from .moe import MoEPlan, run_moe
 from .moe_graph_weights import ExpertStaging, ExpertWeights
 
 if TYPE_CHECKING:
+    from ..kernels.moe.weights.mxfp8_training import MXFP8GradKeys
     from .moe import _ExpertParams
 
 _SPACING = 1024
@@ -126,6 +127,7 @@ class _LayerBuffers:
             scores,
             w.gate_up,
             w.down,
+            mxfp8_grad_keys=w.mxfp8_grad_keys,
             gate_up_bias=w.gate_up_bias,
             down_bias=w.down_bias,
             output_norm=w.output_norm,
@@ -375,10 +377,13 @@ class MoEGraphs:
         slots: Tensor | None,
         batch: ExpertBatch,
         params: _ExpertParams,
+        mxfp8_grad_keys: MXFP8GradKeys | None,
     ) -> Tensor | None:
         tokens, maximum = states.size(0), batch.max_tokens
         gate_up, down, gate_up_bias, down_bias, lora, output_norm = params
-        weights = ExpertWeights(gate_up, down, gate_up_bias, down_bias, output_norm)
+        weights = ExpertWeights(
+            gate_up, down, gate_up_bias, down_bias, output_norm, mxfp8_grad_keys
+        )
         i = self.index
         if i == 0 and not self.recomputing:
             self._check_storage(plan)
@@ -416,8 +421,8 @@ class MoEGraphs:
             self.pending.append((weights, self._factors(lora or ())))
             return None
         graphs = self.buckets[self.key]
-        if i >= len(graphs) or (
-            self.staging is None and not graphs[i].layer.weights.matches(weights)
+        if i >= len(graphs) or not graphs[i].layer.weights.matches(
+            weights, staged=self.staging is not None
         ):
             raise RuntimeError(
                 "Expert weights or call order changed after MoE graph capture"

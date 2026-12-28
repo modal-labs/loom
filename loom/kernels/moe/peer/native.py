@@ -17,14 +17,14 @@ from ..cute_mlp import routed_mlp
 from ..lora import pad_shared, validate_factors
 from ..routing.rows import ExpertOutputNorm, ExpertRoutes
 from ..weights.blockscaled import NativePeerWeight
-from ..weights.mxfp8_training import MXFP8TrainingWeight
 from .nvlink import PeerPlan, peer_routes, prepare_peer_plan
 from .pipeline import DEFAULT_GATE_CHUNK_ROWS
 from .placement import Placement
 
 if TYPE_CHECKING:
     from ..cute_mlp import ExpertWeight
-    from .replicas import ExpertReload
+    from ..weights.mxfp8_training import MXFP8GradKeys
+    from .replicas import ExpertReload, Replicas
 
 
 @dataclass
@@ -42,6 +42,7 @@ class NativePeerPlan:
     replay_down: bool = True
     checkpoint_routes: bool = False
     reload: ExpertReload | None = None
+    replicas: Replicas | None = None
 
     @property
     def route(self) -> PeerPlan:
@@ -162,6 +163,7 @@ def peer_moe(
     lora: tuple[Tensor, ...] | None = None,
     plan: NativePeerPlan,
     placement: Placement,
+    mxfp8_grad_keys: MXFP8GradKeys | None = None,
     adapter_slots: Tensor | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
@@ -184,10 +186,7 @@ def peer_moe(
     route = plan.route
     route.gate_chunk_rows = plan.gate_chunk_rows
     route.gather_stream = plan.projection_stream
-    trainable_mx = isinstance(gate_up, MXFP8TrainingWeight)
-    if trainable_mx != isinstance(down, MXFP8TrainingWeight):
-        raise ValueError("trainable MXFP8 requires two MXFP8 training banks")
-    if trainable_mx:
+    if mxfp8_grad_keys is not None:
         if (
             max(placement.rows, x.size(0)) > route.max_rows
             or x.size(1) > route.max_width
@@ -241,6 +240,7 @@ def peer_moe(
         gate_up,
         down,
         routes=ExpertRoutes(source, dest, scores.contiguous(), plan),
+        mxfp8_grad_keys=mxfp8_grad_keys,
         lora=lora,
         shared_reduced=low,
         adapter_ends=adapter_ends,

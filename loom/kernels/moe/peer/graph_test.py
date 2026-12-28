@@ -38,12 +38,10 @@ def _worker(rank: int, store: str) -> None:
             dy = torch.randn_like(x)
             ids = torch.rand(t, 2 * e, device=dev).topk(k).indices.int()
             scores = torch.rand(t, k, device=dev, requires_grad=True)
-            weights = w, d
+            grad_keys = None
             if provider == "mxfp8":
-                from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
-
                 w, d = (v.detach().float().requires_grad_() for v in (w, d))
-                weights = MXFP8TrainingWeight(w), MXFP8TrainingWeight(d)
+                grad_keys = (None, None)
             leaves = x, scores, w, d
             plan = build_moe_plan(
                 dev,
@@ -65,12 +63,12 @@ def _worker(rank: int, store: str) -> None:
             def forward(routes: torch.Tensor, peer: bool) -> torch.Tensor:
                 if not peer and provider != "mxfp8":
                     return reference_moe(
-                        reference, x, routes, scores, *weights, group=group
+                        reference, x, routes, scores, w, d, group=group
                     )
                 assert plan._peer is not None
                 # Compare trainable MXFP8 to a single wave in the same order.
                 plan._peer.gate_chunk_rows = 237 if peer else None
-                return run_moe(plan, x, routes, scores, *weights)
+                return run_moe(plan, x, routes, scores, w, d, mxfp8_grad_keys=grad_keys)
 
             def run(peer: bool) -> tuple[torch.Tensor, ...]:
                 y = forward(ids, peer)

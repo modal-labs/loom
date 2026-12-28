@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from ..block_scaled_tensor import BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
 from ..kernels.moe.capture import current_capture
 from ..kernels.moe.lora import source_weight
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from ..kernels.moe.cute_mlp import ExpertWeight
     from ..kernels.moe.peer.native import NativePeerPlan
     from ..kernels.moe.peer.replicas import ReplicaPool
+    from ..kernels.moe.weights.mxfp8_training import MXFP8GradKeys
 
     # Projection weights, biases, adapters and output scales travel together.
     type _ExpertParams = tuple[
@@ -256,6 +258,7 @@ def run_moe(
     lora: tuple[Tensor, ...] | None = None,
     output_norm: ExpertOutputNorm | None = None,
     adapter_slots: Tensor | None = None,
+    mxfp8_grad_keys: MXFP8GradKeys | None = None,
 ) -> Tensor:
     """Apply a prepared MoE to [tokens, hidden] rows and [tokens, k] routes.
 
@@ -270,16 +273,21 @@ def run_moe(
     omitting gate for squared ReLU. For mixed LoRA, stack each factor on its
     leading adapter axis and pass a nondecreasing slot ID per source token.
     Optional output_norm applies RMSNorm with [E,H] scales before mixing.
+    Pass mxfp8_grad_keys=(gate_key, down_key) for MXFP8 training on packed
+    or dense weights. A None key disables stochastic rounding for that projection.
     """
     mlp = plan._local_mlp
     if mlp is None:
         raise RuntimeError("MoE plan is closed")
+    if mxfp8_grad_keys is None and any(
+        isinstance(w, BlockScaledTensor) and w.requires_grad for w in (gate_up, down)
+    ):
+        raise ValueError("trainable packed experts require mxfp8_grad_keys")
     if lora is not None:
         if len(lora) != (6 if plan.activation.gated else 4):
             raise ValueError("Expected an A/B pair for each expert projection")
-        if any(
-            hasattr(w, "master") or (isinstance(w, Tensor) and w.requires_grad)
-            for w in (gate_up, down)
+        if mxfp8_grad_keys is not None or any(
+            isinstance(w, Tensor) and w.requires_grad for w in (gate_up, down)
         ):
             raise ValueError("expert LoRA requires frozen gate/up and down weights")
     if (
@@ -310,7 +318,14 @@ def run_moe(
     params = gate_up, down, gate_up_bias, down_bias, lora, output_norm
     if batch is not None and batch.replay is not None:
         output = batch.replay.run(
-            plan, states, expert_ids, scores, adapter_slots, batch, params
+            plan,
+            states,
+            expert_ids,
+            scores,
+            adapter_slots,
+            batch,
+            params,
+            mxfp8_grad_keys,
         )
         if output is not None:
             return output
@@ -327,11 +342,12 @@ def run_moe(
             adapters,
             save,
             mlp,
+            mxfp8_grad_keys,
         )
 
     from ..kernels.moe.peer.native import peer_moe
     from ..kernels.moe.peer.placement import place_routes
-    from ..kernels.moe.peer.replicas import ExpertReload, replicate_experts
+    from ..kernels.moe.peer.replicas import ExpertReload, Replicas, replicate_experts
 
     peer, pool = plan._peer, plan._replicas
     assert peer is not None and pool is not None
@@ -354,12 +370,14 @@ def run_moe(
         if capture is not None
         else None,
     )
-    if output_norm is None:
-        view.reload = ExpertReload.for_trainable(
-            pool, placement.replicas, gate_up, down
-        )
+    replicas = Replicas(placement.replicas.contiguous(), pool)
+    if mxfp8_grad_keys is not None:
+        # MXFP8 stages one projection at a time and reuses the buffer for dW.
+        view.replicas = replicas
+    elif output_norm is None:
+        view.reload = ExpertReload.for_trainable(pool, replicas.ids, gate_up, down)
     gate_up, down, gate_up_bias, down_bias, lora, output_norm = replicate_experts(
-        placement.replicas, pool, *params, reload=view.reload
+        replicas, *params, reload=view.reload, defer_weights=view.replicas is not None
     )
     return peer_moe(
         states,
@@ -370,6 +388,7 @@ def run_moe(
         lora=lora,
         adapter_slots=adapter_slots,
         plan=view,
+        mxfp8_grad_keys=mxfp8_grad_keys,
         placement=placement,
         activation=plan.activation,
         gate_up_bias=gate_up_bias,
@@ -388,6 +407,7 @@ def _grouped_routes(
     adapters: int,
     save: DType | None,
     local_mlp: Callable[..., Tensor],
+    mxfp8_grad_keys: MXFP8GradKeys | None,
 ) -> Tensor:
     """Group local rows by expert and adapter, then restore token order."""
     gate_up, down, gate_up_bias, down_bias, lora, output_norm = params
@@ -432,6 +452,7 @@ def _grouped_routes(
         save_preactivation=save,
         lora=lora,
         shared_reduced=local_a,
+        mxfp8_grad_keys=mxfp8_grad_keys,
         **options,
     )
     if fuse_local:

@@ -89,6 +89,16 @@ def _pack(x: torch.Tensor) -> BlockScaledTensor:
     return BlockScaledTensor.quantize(x, DType.MXFP8, block_shape=(32, 32))
 
 
+def test_idle_expert_has_dense_zero_gradient() -> None:
+    from loom.kernels.moe.torch_mlp import empty_expert_output
+
+    weight = _pack(torch.randn(2, 64, 32)).requires_grad_()
+    x = torch.empty(0, 32, dtype=torch.bfloat16, requires_grad=True)
+    dx, dw = torch.autograd.grad(empty_expert_output(x, weight).sum(), (x, weight))
+    assert dx.shape == x.shape
+    torch.testing.assert_close(dw, torch.zeros(weight.shape, dtype=torch.float32))
+
+
 def test_mxfp8_state_dict_uses_registered_parameter() -> None:
     layer = BlockScaledModule()
     layer.weight = torch.nn.Parameter(_pack(torch.randn(32, 32)), requires_grad=False)
@@ -173,14 +183,12 @@ class _Projections(torch.nn.Module):
             torch.nn.init.normal_(p, std=0.05)
 
     def forward(self, x: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:
-        from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
+        from loom.kernels.moe.weights.mxfp8_training import mxfp8_project
 
         gate, down = self.experts.operands()
-        assert isinstance(gate, MXFP8TrainingWeight) and isinstance(
-            down, MXFP8TrainingWeight
-        )
-        a, b = gate.project(self.proj(x), cu).chunk(2, -1)
-        return down.project(a * b, cu)
+        assert isinstance(gate, torch.Tensor) and isinstance(down, torch.Tensor)
+        a, b = mxfp8_project(self.proj(x), gate, cu).chunk(2, -1)
+        return mxfp8_project(a * b, down, cu)
 
 
 def _worker(rank: int, store: str) -> None:

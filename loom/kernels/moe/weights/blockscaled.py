@@ -156,7 +156,6 @@ class NativePeerWeight:
     _replica_rounding: Tensor | None = field(default=None, kw_only=True, repr=False)
     grad_key: RoundingKey | None = field(default=None, kw_only=True, repr=False)
     reload: Callable[[], Self] | None = field(default=None, kw_only=True, repr=False)
-    native_blockscaled = True
 
     def pack_rows(self, x: Tensor, cu: Tensor) -> PackedRows:
         """Pack activations once for forward and optional replay."""
