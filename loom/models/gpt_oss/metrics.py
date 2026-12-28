@@ -65,9 +65,13 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
         metadata = _packed_metadata(packed[0])
         resident_bytes = sum(resident_projection_bytes(bank) for bank in packed)
     else:
+        # A trainable packed leaf exposes a logical BF16 dtype to autograd.
+        weights = [
+            w.to_local() if isinstance(w, DTensor) else w for w in projection_tensors
+        ]
         resident_bytes = sum(
-            w.to_local().nbytes if isinstance(w, DTensor) else w.nbytes
-            for w in projection_tensors
+            w.storage_bytes if isinstance(w, BlockScaledTensor) else w.nbytes
+            for w in weights
         )
         dtype = DType.from_torch(projection_tensors[0].dtype)
         plan = banks[0].moe_plan
@@ -79,8 +83,19 @@ def expert_precision(model: GptOss, pretrained: bool) -> dict[str, Any]:
             "projection_backend": plan.backend if plan is not None else "torch",
         }
         if model.mxfp8_training:
+            formats = tuple(
+                dict.fromkeys(
+                    w.format if isinstance(w, BlockScaledTensor) else dtype
+                    for w in weights
+                )
+            )
+            if len(formats) > 1:
+                metadata.update(resident_format="mixed", resident_dtype=formats)
+            elif formats == (DType.MXFP8,):
+                metadata.update(
+                    resident_format="mxfp8_e4m3_e8m0", resident_dtype=DType.MXFP8
+                )
             metadata.update(
-                resident_dtype=DType.BF16,
                 forward_arithmetic=DType.MXFP8,
                 input_gradient_arithmetic=DType.MXFP8,
                 weight_gradient_arithmetic=DType.MXFP8,
