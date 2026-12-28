@@ -18,12 +18,12 @@ from .._testing import reference_moe
     "weight,invalid", [(DType.MXFP4, DType.NVFP4), (DType.NVFP4, DType.MXFP8)]
 )
 def test_fp4_activation_formats(weight: DType, invalid: DType) -> None:
-    plan = build_moe_plan("cpu", weight_format=weight)
-    assert plan.activation_format == plan.weight_format == weight
-    with pytest.raises(ValueError, match="activation_format requires weight_format"):
+    plan = build_moe_plan("cpu", forward_dtype=weight)
+    assert plan.activation_format == plan.forward_dtype == weight
+    with pytest.raises(ValueError, match="activation_format requires forward_dtype"):
         build_moe_plan("cpu", activation_format=weight)
     with pytest.raises(ValueError, match=f"do not support {invalid}"):
-        build_moe_plan("cpu", weight_format=weight, activation_format=invalid)
+        build_moe_plan("cpu", forward_dtype=weight, activation_format=invalid)
     with torch.device("meta"):
         assert ExpertBank(128, 128, 2, weight_format=weight).activation_format == weight
         with pytest.raises(ValueError, match=f"do not support {invalid}"):
@@ -86,7 +86,7 @@ def test_mxfp4_experts_with_mxfp8_inputs() -> None:
         scores = torch.rand(ids.shape)
     y = bank(x, ids, scores)
     assert torch.equal(y[:13], bank(x[:13], ids[:13], scores[:13]))
-    w4a4 = build_moe_plan(x.device, weight_format=DType.MXFP4)
+    w4a4 = build_moe_plan(x.device, forward_dtype=DType.MXFP4)
     with pytest.raises(ValueError, match="MoE plan expects"):
         run_moe(w4a4, x, ids, scores, *bank.operands())
     # A4 inputs have appreciably more error than A8 at these scales.
@@ -122,7 +122,7 @@ def _ep_worker(rank: int, store: str) -> None:
     peer = build_moe_plan(
         device,
         group=group,
-        weight_format=DType.MXFP4,
+        forward_dtype=DType.MXFP4,
         activation_format=DType.MXFP8,
         activation=bank.activation,
         peer=workspace,

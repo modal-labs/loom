@@ -180,7 +180,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
     else:
         lora = None
         trainable = (gate.requires_grad_(), down.requires_grad_())
-    plan = build_moe_plan(x.device, weight_format=DType.MXFP8 if mxfp8 else DType.BF16)
+    plan = build_moe_plan(x.device, forward_dtype=DType.MXFP8 if mxfp8 else DType.BF16)
     key = RoundingKey(33, x.device)
     grad_keys = MoEGradKeys(gate_up=key.site("gate"), down=key.site("down"))
     if mxfp8:
@@ -202,7 +202,7 @@ def test_local_replay_matches_expanded_rows(rank: int, mxfp8: bool) -> None:
         lora=lora,
         shared_reduced=dispatch(_project_source(x, lora)) if lora else None,
         save_preactivation=plan.save_preactivation,
-        weight_format=plan.weight_format,
+        forward_dtype=plan.forward_dtype,
         grad_keys=grad_keys if mxfp8 else MoEGradKeys(),
     )
     reference = CombineRows.apply(rows, order, inverse, scores)

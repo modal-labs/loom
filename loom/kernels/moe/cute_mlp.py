@@ -243,7 +243,7 @@ def routed_mlp(
     down: ExpertWeight,
     *,
     routes: ExpertRoutes | None = None,
-    weight_format: DType | None = None,
+    forward_dtype: DType | None = None,
     grad_keys: MoEGradKeys = MoEGradKeys(),
     adapter_ends: Tensor | None = None,
     lora: tuple[Tensor, ...] | None = None,
@@ -285,7 +285,7 @@ def routed_mlp(
     if rows.ndim != 2 or rows.dtype != torch.bfloat16 or not rows.is_cuda:
         raise ValueError("routed_mlp requires a 2D CUDA BF16 input")
     peer = routes.peer if routes is not None else None
-    mx_training = weight_format == DType.MXFP8 and isinstance(gate_up, Tensor)
+    mx_training = forward_dtype == DType.MXFP8 and isinstance(gate_up, Tensor)
     peer_projection = peer is not None and not mx_training
     if not peer_projection and torch.cuda.get_device_capability(rows.device)[0] != 10:
         raise ValueError("routed_mlp requires a Blackwell SM100/SM103 GPU")
