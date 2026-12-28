@@ -452,7 +452,11 @@ class BlockScaledTensor(Tensor):
             )
         if func == aten.new_zeros.default:
             shape = tuple(rest[0])
-            if len(shape) != x.ndim or x.ndim == 1 or shape[-1] != x.size(-1):
+            if (
+                len(shape) != x.ndim
+                or x.ndim == 1
+                or (shape[-1] != x.size(-1) and not x.is_mxfp8_2d)
+            ):
                 raise ValueError("expected the same block-scaled input width")
             return empty_packed(
                 shape,
@@ -462,7 +466,7 @@ class BlockScaledTensor(Tensor):
                 zero=True,
                 with_outer=x.expert_scales is not None,
             )
-        # DTensor.full_tensor() gathers on dim 0, then reorders row shards.
+        # DTensor.full_tensor() gathers on dim 0, then reorders row or column shards.
         if func == c10d._wrap_tensor_autograd.default:
             return c10d.wait_tensor.default(x)
         if func in (c10d.all_gather_into_tensor.default, c10d.wait_tensor.default):
@@ -476,11 +480,11 @@ class BlockScaledTensor(Tensor):
         if func == aten.cat.default:
             dim = (rest[0] if rest else 0) % x[0].ndim
             if (
-                dim == x[0].ndim - 1
-                or any(not isinstance(t, cls) or t.format != x[0].format for t in x)
+                any(not isinstance(t, cls) or t.format != x[0].format for t in x)
+                or (dim == x[0].ndim - 1 and not x[0].is_mxfp8_2d)
                 or len({t.block_shape for t in x if t.size(dim)}) > 1
             ):
-                raise ValueError("concatenate matching block-scaled matrices or rows")
+                raise ValueError("concatenate matching block-scaled shards")
             parts = []
             for values in zip(*(t.parts for t in x), strict=True):
                 first = values[0]
@@ -539,52 +543,54 @@ class BlockScaledTensor(Tensor):
         outer_stride: tuple[int, ...],
         module: nn.Module,
         mp_policy: MixedPrecisionPolicy,
-    ) -> tuple[tuple[Tensor, ...], int]:
-        rows = self.ndim == 3 and (
+    ) -> tuple[tuple[Tensor, ...], tuple[int, int]]:
+        dim = 0
+        if outer_size[-1] != self.size(-1):
+            dim = self.ndim - 1
+        elif self.ndim == 3 and (
             outer_size[1] != self.size(1)
             or (self.size(1) == 0 and outer_size[0] == self.size(0))
-        )
-        dim = int(rows)
+        ):
+            dim = 1
         if outer_size[dim] != self.size(dim) * mesh.size():
             raise ValueError("block-scaled FSDP requires evenly sized shards")
-        # Row-sharded matrices already have their complete outer scales.
-        parts = self.parts if self.ndim == 3 and not rows else self.parts[:2]
-        # For empty expert banks the gathered leading dimension cannot tell us
-        # how many row shards to interleave.
-        return parts, mesh.size() if rows else 0
+        # Only whole-expert shards split the outer scales.
+        parts = self.parts if self.ndim == 3 and dim == 0 else self.parts[:2]
+        return parts, (dim, mesh.size())
 
     def fsdp_post_all_gather(
         self,
         outputs: tuple[Tensor, ...],
-        row_shards: int,
+        placement: tuple[int, int],
         param_dtype: torch.dtype,
         *,
         out: Self | None = None,
     ) -> tuple[Self, list[Tensor]] | None:
-        if not row_shards or self.size(0) == 1:
+        dim, shards = placement
+        if dim == 0 or (dim == 1 and self.size(0) == 1):
             # These views share the all-gather buffers reused by FSDP.
             if out is not None:
                 return None
-            if row_shards:
+            if dim:
                 outputs = tuple(t.flatten(0, 1).unsqueeze(0) for t in outputs)
             outer = outputs[2] if len(outputs) == 3 else self.expert_scales
             return type(self)(*outputs[:2], outer, format=self.format), []
 
-        # A rank-major gather of [E, N/world, ...] must interleave ranks inside E.
-        experts = self.size(0)
+        # Interleave ranks along the same axis in the codes and the scale grid.
         if out is None:
-            parts = [
-                t.new_empty((experts, row_shards * t.size(1), *t.shape[2:]))
-                for t in outputs
-            ]
+            parts = []
+            for t in self.parts[:2]:
+                shape = list(t.shape)
+                shape[dim] *= shards
+                parts.append(t.new_empty(shape))
         else:
             parts = [out.blocks, out.scales]
         # Backward rehydrates the same frozen bytes saved by forward. Mirror
         # FSDP's own copy-out so autograd sees no mutation of those values.
         with torch.autograd._unsafe_preserve_version_counter(tuple(parts)):
             for src, dest in zip(outputs, parts, strict=True):
-                dest.unflatten(1, (row_shards, -1)).copy_(
-                    src.unflatten(0, (row_shards, experts)).transpose(0, 1)
+                dest.unflatten(dim, (shards, src.size(dim))).copy_(
+                    src.unflatten(0, (shards, -1)).movedim(0, dim)
                 )
         if out is None:
             return type(self)(*parts, self.expert_scales, format=self.format), parts
@@ -608,18 +614,17 @@ def broadcast_block_scaled(module: nn.Module) -> set[str]:
 
 
 def prepare_block_scaled_fsdp(module: nn.Module) -> None:
-    """Call once after fully_shard for expert banks using Shard(1).
+    """Call once after fully_shard for frozen block-scaled weights.
 
     FSDP's nonzero-dimension copy-out reshapes every gathered component
-    to the *logical* weight size. Request rank-major copy-out for these frozen
-    parameters only. Their DTensor placements remain Shard(1) and the tensor's
-    post-gather hook restores row order using each physical component's shape.
+    to the *logical* weight size. Request rank-major copy-out without changing
+    DTensor placements. The post-gather hook restores each component's layout.
     """
     assert isinstance(module, FSDPModule)
     for group in module._get_fsdp_state()._fsdp_param_groups:
         for param in group.fsdp_params:
             local = _local(param.sharded_param)
-            if isinstance(local, BlockScaledTensor) and param.fsdp_placement.dim == 1:
+            if isinstance(local, BlockScaledTensor) and param.fsdp_placement.dim != 0:
                 if param.sharded_param.requires_grad:
                     raise ValueError("block-scaled FSDP requires frozen weights")
                 param.fsdp_placement = Shard(0)
