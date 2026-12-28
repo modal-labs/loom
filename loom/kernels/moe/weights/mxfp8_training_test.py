@@ -274,7 +274,7 @@ def test_public_routed_layer_weight_grads() -> None:
     x = rand(71, k, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 2], [2, 0]], device=x.device).repeat(36, 1)[:71]
     scores = rand(71, 2)
-    plan = build_moe_plan(x.device, backend="cute", compute=DType.MXFP8)
+    plan = build_moe_plan(x.device, backend="cute", weight_format=DType.MXFP8)
     with pytest.raises(ValueError, match="expert LoRA requires frozen"):
         run_moe(plan, x, ids, scores, gate, down, lora=lora)
     y = run_moe(plan, x, ids, scores, gate, down)
@@ -357,7 +357,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
 
     from loom.block_scaled_tensor import BlockScaledTensor
     from loom.kernels.rounding import RoundingKey
-    from loom.layers import MoEWorkspace, build_moe_plan, run_moe
+    from loom.layers import MoEGradKeys, MoEWorkspace, build_moe_plan, run_moe
     from loom.layers.adapter_routing import ExpertBatch, use_expert_batch
     from loom.numerics import DType
 
@@ -379,7 +379,11 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         experts_per_rank=e,
     )
     plan = build_moe_plan(
-        dev, group=group, peer=peer, compute=DType.MXFP8, save_preactivation=DType.MXFP8
+        dev,
+        group=group,
+        peer=peer,
+        weight_format=DType.MXFP8,
+        save_preactivation=DType.MXFP8,
     )
     assert plan._peer is not None and plan._peer.checkpoint_routes
 
@@ -400,7 +404,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
     changed[: t // 2] = torch.arange(k, device=dev)
     scores = torch.rand(t, k, device=dev, requires_grad=True)
 
-    grad_keys = key.site("gate"), key.site("down")
+    grad_keys = MoEGradKeys(gate_up=key.site("gate"), down=key.site("down"))
 
     def step(choices: Tensor, depth: int = 1) -> tuple[Tensor, ...]:
         out = x

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 
 from ..kernels.rounding import RoundingKey
 
-# Stochastic rounding sites for gate/up and down, respectively.
-type MoEGradKeys = tuple[RoundingKey | None, RoundingKey | None]
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MoEGradKeys:
+    """Supply a separate rounding key for each projection that uses stochastic rounding."""
+
+    gate_up: RoundingKey | None = None
+    down: RoundingKey | None = None
 
 
 class MoEActivation(StrEnum):

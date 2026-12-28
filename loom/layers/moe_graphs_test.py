@@ -30,14 +30,16 @@ from loom_miles.forward import miles_logits, miles_microbatch
 
 def test_graph_matches_rounding_sites() -> None:
     from loom.kernels.rounding import RoundingKey
+    from loom.layers import MoEGradKeys
     from loom.layers.moe_graph_weights import ExpertWeights
 
     w = torch.empty(1)
     key = RoundingKey(17)
 
     def weights(site: RoundingKey | None) -> ExpertWeights:
-        return ExpertWeights(w, w, None, None, grad_keys=(site, None))
+        return ExpertWeights(w, w, None, None, grad_keys=MoEGradKeys(gate_up=site))
 
+    assert ExpertWeights(w, w, None, None).matches(weights(None))
     captured = weights(key.site("gate"))
     assert captured.matches(weights(key.site("gate")))
     assert not captured.matches(weights(key.site("down")))

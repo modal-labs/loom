@@ -55,7 +55,8 @@ def test_training_precision_selects_storage(
     )
     model.configure_training(TrainingConfig(training_precision=DType.MXFP8))
     bank = model.expert_banks()[0]
-    assert bank.moe_plan is not None and bank.moe_plan.compute == DType.MXFP8
+    assert bank.moe_plan is not None
+    assert bank.moe_plan.weight_format == bank.moe_plan.activation_format == DType.MXFP8
     assert bank.grad_key is not None
     configure_mxfp8_training(model, enabled=False)
     assert bank.moe_plan is None
