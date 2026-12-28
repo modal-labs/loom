@@ -125,3 +125,29 @@ def test_distributed_cli_reports_real_targets_padding_and_flops(
     assert report["mean"]["input_tokens_per_sec_per_gpu"] == pytest.approx(
         57 * 1000 / (2 * report["mean"]["total_ms"])
     )
+
+
+def test_throughput_and_mfu_use_the_slowest_rank_per_step() -> None:
+    def step(fwd: int, bwd: int) -> dict[str, int]:
+        stats = dict(optimizer_ms=1, loss=1, target_tokens=80, grad_norm=1)
+        return dict(forward_ms=fwd, backward_ms=bwd, total_ms=fwd + bwd + 1, **stats)
+
+    # The slowest rank changes between steps, and between forward and backward.
+    ranks = [
+        {
+            "steps": [step(5, 1), step(1, 1)],
+            "useful_flops_per_step": {"forward": 3e9},
+            "compute_peak": {"tflops_per_gpu": 1},
+        },
+        {
+            "steps": [step(1, 3), step(3, 5)],
+            "useful_flops_per_step": {"forward": 9e9},
+            "compute_peak": {"tflops_per_gpu": 2},
+        },
+    ]
+    _, mean = bench.summarize(ranks, input_tokens=160, world_size=2)
+    assert mean["input_tokens_per_sec_per_gpu"] == pytest.approx(80 / 0.008)
+    mfu = bench.summarize_mfu(ranks, mean)
+    # 12 GFLOPs at 3 TFLOP/s over an average 8 ms step, including 1 ms for the optimizer.
+    assert mfu["step_percent"] == pytest.approx(50)
+    assert mfu["forward_backward_percent"] == pytest.approx(100 * 4 / 7)

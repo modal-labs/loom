@@ -818,9 +818,6 @@ def _benchmark(
         "offload_optimizer_state": config.offload_optimizer_state,
         "optimizer": config.optimizer.name,
         "optimizer_moment_dtype": args.optimizer_moment_dtype,
-        "fused_optimizer": all(
-            group["fused"] and not group.get("muon") for group in optimizer.param_groups
-        ),
         "lr": args.lr,
         "parallelism": args.parallelism.report() | {"pp": 1, "tp": 1},
         "torch": str(torch.__version__),
