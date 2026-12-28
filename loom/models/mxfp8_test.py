@@ -9,7 +9,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
-from loom.block_scaled_tensor import MXFP8Parameter
+from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.layers.linear import Linear
 from loom.models import build_model
 from loom.models.moe import ExpertBank
@@ -25,7 +25,7 @@ from loom.training_state import TrainingState
 from .mxfp8 import configure_mxfp8_training
 
 
-def test_training_precision_selects_resident_formats(
+def test_training_precision_selects_storage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model = build_model(
@@ -60,6 +60,7 @@ def test_training_precision_selects_resident_formats(
     configure_mxfp8_training(model, enabled=True)
     training_optimizer(model, torch.device("meta"), 1e-3)
     assert dict(model.named_parameters()) == original
+    assert model.expert_precision(pretrained=True)["resident_dtype"] == DType.MXFP8
     # Removing the rounding key must leave the chosen arithmetic intact.
     proj.grad_key = model.expert_banks()[0].grad_key = None
     layout = Parallelism(num_gpus=4, fsdp=2)
@@ -84,12 +85,40 @@ def test_training_precision_selects_resident_formats(
         assert policies[name].forward == DType.BF16
 
 
+def _pack(x: torch.Tensor) -> BlockScaledTensor:
+    return BlockScaledTensor.quantize(x, DType.MXFP8, block_shape=(32, 32))
+
+
+def test_mxfp8_state_dict_uses_registered_parameter() -> None:
+    layer = BlockScaledModule()
+    layer.weight = torch.nn.Parameter(_pack(torch.randn(32, 32)), requires_grad=False)
+    assert layer.state_dict().keys() == {"weight_blocks", "weight_scales"}
+    layer.weight.requires_grad_()
+    state = layer.state_dict()
+    assert state.keys() == {"weight"} and not state["weight"].requires_grad
+
+
+@pytest.mark.parametrize("fmt", [DType.MXFP8, DType.MXFP4])
+def test_rowwise_packed_weights_stay_frozen(fmt: DType) -> None:
+    weight = BlockScaledTensor.quantize(torch.randn(32, 32), fmt)
+    with pytest.raises(ValueError):
+        weight.requires_grad_()
+
+
 def test_packed_column_shard_is_a_view() -> None:
-    weight = MXFP8Parameter.pack(torch.randn(96, 128))
-    shard = weight.narrow(1, 64, 64)
-    assert isinstance(shard, MXFP8Parameter)
+    master = torch.randn(96, 128)
+    weight = _pack(master).requires_grad_()
+    shard = weight.detach().narrow(1, 64, 64)
+    assert isinstance(shard, BlockScaledTensor)
     assert shard.blocks.is_set_to(weight.blocks[:, 64:])
     assert shard.scales.is_set_to(weight.scales[:, 2:])
+    master[:, 64:].mul_(-2)
+    shard.copy_(master[:, 64:])
+    expected = _pack(master)
+    assert torch.equal(
+        weight.blocks.view(torch.uint8), expected.blocks.view(torch.uint8)
+    )
+    assert torch.equal(weight.scales, expected.scales)
     with pytest.raises(ValueError, match="align"):
         weight.narrow(1, 16, 64)
 
@@ -102,6 +131,7 @@ def test_gpt_oss_expert_storage_metrics(monkeypatch: pytest.MonkeyPatch) -> None
     configure_mxfp8_training(model, enabled=True)
     dense = model.expert_precision(pretrained=True)
     elements = dense["logical_projection_elements"]
+    assert isinstance(elements, int)
     assert dense["resident_dtype"] == DType.BF16
     assert dense["resident_projection_bytes"] == 2 * elements
 
@@ -181,7 +211,9 @@ def _worker(rank: int, store: str) -> None:
                 optimizer=config,
             )
             assert isinstance(opt, AdamW)
-            assert all(isinstance(local(p), MXFP8Parameter) for p in model.parameters())
+            assert all(
+                isinstance(local(p), BlockScaledTensor) for p in model.parameters()
+            )
             x = torch.randn(
                 147, width, device=device, dtype=torch.bfloat16, requires_grad=True
             )
@@ -241,10 +273,10 @@ def test_mxfp8_masters_survive_warmup_and_checkpoint(tmp_path: Path) -> None:
         checkpoint = state.state_dict()["model"]
         assert checkpoint.keys() == expected.keys()
         for name, p in model.named_parameters():
-            assert isinstance(p, MXFP8Parameter) and p.grad_dtype == torch.float32
+            assert isinstance(p, BlockScaledTensor) and p.grad_dtype == torch.float32
             assert p.storage_bytes == p.numel() + p.numel() // 1024
             assert torch.equal(expected[name], checkpoint[name])
-            packed = MXFP8Parameter.pack(expected[name])
+            packed = _pack(expected[name])
             assert torch.equal(
                 p.blocks.view(torch.uint8), packed.blocks.view(torch.uint8)
             )

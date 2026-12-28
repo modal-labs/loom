@@ -203,9 +203,10 @@ def test_packed_tokens_match_grouped_cast() -> None:
 
 
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
-    from loom.block_scaled_tensor import MXFP8Parameter
+    from loom.block_scaled_tensor import BlockScaledTensor
     from loom.kernels.blockscaled import MXFP8Buffers, convert
     from loom.kernels.moe.weights.mxfp8_training import _weight_operand
+    from loom.numerics import DType
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
@@ -215,7 +216,7 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     recast, scales, _ = convert(w.mT, MXFP8Buffers.empty(w.mT.shape, w.mT.device))
     assert torch.equal(recast.view(torch.uint8), q.view(torch.uint8).mT)
     assert torch.equal(scales, st)
-    compact = MXFP8Parameter.pack(w)
+    compact = BlockScaledTensor.quantize(w, DType.MXFP8, block_shape=(32, 32))
     for transpose in (False, True):
         packed = _weight_operand(compact, None, transpose=transpose)
         assert packed.qdata.is_set_to(
@@ -365,7 +366,7 @@ def test_peer_reloads_mxfp8_weights_for_backward(peer_store: str) -> None:
 def _checkpoint_worker(rank: int, store: str) -> None:
     from torch import Tensor
 
-    from loom.block_scaled_tensor import MXFP8Parameter
+    from loom.block_scaled_tensor import BlockScaledTensor
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
     from loom.kernels.rounding import RoundingKey
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
@@ -444,7 +445,10 @@ def _checkpoint_worker(rank: int, store: str) -> None:
 
             # Read the same codes in both GEMM orientations, including guest experts.
             w1, w2 = (
-                MXFP8Parameter.pack(w.detach()).requires_grad_() for w in (w1, w2)
+                BlockScaledTensor.quantize(
+                    w.detach(), DType.MXFP8, block_shape=(32, 32)
+                ).requires_grad_()
+                for w in (w1, w2)
             )
             check_same(chain, step(changed, 3))
     finally:

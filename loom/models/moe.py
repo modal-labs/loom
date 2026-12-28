@@ -11,11 +11,7 @@ from typing import TYPE_CHECKING, Any, Self
 import torch
 from torch import Tensor, nn
 
-from loom.block_scaled_tensor import (
-    BlockScaledModule,
-    BlockScaledTensor,
-    MXFP8Parameter,
-)
+from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
@@ -256,29 +252,10 @@ class ExpertBank(BlockScaledModule):
     def num_experts(self) -> int:
         return self.down_proj.size(0)
 
-    def precision_metrics(self) -> dict[str, object]:
-        from loom.optimizer.sharding import local
-
-        trainable = self.down_proj.requires_grad
-        compute = DType.MXFP8 if self.mxfp8_training else DType.BF16
-        metrics: dict[str, object] = {
-            "resident_dtype": DType.MXFP8
-            if isinstance(local(self.down_proj), MXFP8Parameter)
-            else self.weight_format,
-            "forward_arithmetic": compute,
-            "input_gradient_arithmetic": compute,
-            "weight_gradient_arithmetic": compute if trainable else None,
-            "experts_per_rank": self.num_experts,
-            "expert_projection_weight_gradients": trainable,
-        }
-
-        if self.forward_dtype.is_block_scaled:
-            metrics.update(
-                forward_arithmetic=self.forward_dtype,
-                forward_activation_dtype=self.activation_format,
-                input_gradient_arithmetic=self.backward_dtype,
-            )
-        return metrics
+    def projection_weights(self) -> tuple[nn.Parameter, ...]:
+        if self.weight_format == DType.FP8_BLOCK:
+            return self.gate_proj, self.up_proj, self.down_proj
+        return self.gate_up_proj, self.down_proj
 
     def projection_grad_keys(
         self, visit: int
@@ -440,6 +417,20 @@ class SharedExpertMoE(nn.Module):
             top_k=self.gate.top_k,
             input_grad=input_grad,
         )
+
+
+def resident_projection_bytes(*banks: ExpertBank) -> int:
+    """Count local allocations once, including cached operands that alias weights."""
+    from loom.optimizer.sharding import local
+
+    parts = []
+    for bank in banks:
+        for weight in bank.projection_weights():
+            w = local(weight)
+            parts.extend(w.parts if isinstance(w, BlockScaledTensor) else (w,))
+        for operand in bank.native.first or ():
+            parts.extend((operand.forward_operand.qdata, operand.forward_operand.scale))
+    return sum(storage.nbytes() for storage in {t.untyped_storage() for t in parts})
 
 
 class RoutedModel(Model):
@@ -677,7 +668,77 @@ class RoutedModel(Model):
             self.peer_tokens_per_rank = 0
 
     def expert_precision(self, pretrained: bool) -> dict[str, object]:
-        return self.expert_banks()[0].precision_metrics()
+        """Report actual expert storage separately from projection arithmetic."""
+        from loom.optimizer.sharding import local
+
+        banks = self.expert_banks()
+        first = banks[0]
+        ep = self.expert_parallel
+        degree = ep.group.size() if ep is not None else 1
+        sharded = set(self.expert_sharded_parameters()) if ep is not None else set()
+        weights = [w for bank in banks for w in bank.projection_weights()]
+
+        def formats(values: Iterator[DType]) -> DType | tuple[DType, ...]:
+            unique = tuple(dict.fromkeys(values))
+            return unique[0] if len(unique) == 1 else unique
+
+        def storage(weight: Tensor) -> DType:
+            shard = local(weight)
+            return (
+                shard.format
+                if isinstance(shard, BlockScaledTensor)
+                else DType.from_torch(shard.dtype)
+            )
+
+        trainable = first.down_proj.requires_grad
+        if first.mxfp8_training:
+            forward = backward = DType.MXFP8
+        elif first.weight_format.is_block_scaled:
+            forward = formats(b.forward_dtype for b in banks)
+            backward = formats(b.backward_dtype for b in banks)
+        else:
+            forward = backward = DType.from_torch(first.down_proj.dtype)
+        metrics: dict[str, object] = {
+            "resident_dtype": formats(storage(w) for w in weights),
+            "resident_projection_bytes": resident_projection_bytes(*banks),
+            "logical_projection_elements": degree * sum(w.numel() for w in weights),
+            "forward_arithmetic": forward,
+            "input_gradient_arithmetic": backward,
+            "weight_gradient_arithmetic": forward if trainable else None,
+            "experts_per_rank": first.num_experts,
+            "expert_projection_weight_gradients": trainable,
+            "expert_adapter_parameters": sum(
+                p.numel() * (degree if p in sharded else 1)
+                for b in banks
+                if b.expert_lora is not None
+                for p in b.expert_lora.parameters()
+            ),
+        }
+        packed = first.weight_format.is_block_scaled
+        native = first.forward_dtype.is_block_scaled
+        if packed:
+            metrics["forward_activation_dtype"] = formats(
+                b.activation_format for b in banks
+            )
+            metrics["weight_decode"] = (
+                "native_blockscaled_mma" if native else "temporary_bf16_projection"
+            )
+
+        backend = first.moe_plan.backend if first.moe_plan else "torch"
+        family = training_gpu_family(first.down_proj.device)
+        if ep is not None and family == "hopper":
+            backend = "hopper_peer_transient_bf16" if packed else "hopper_peer_bf16"
+        elif first.mxfp8_training or native:
+            backend = "cute_blockscaled_grouped_mm"
+        elif packed:
+            if backend == "cute":
+                backend = "cute_transient_bf16_grouped_mm"
+            elif family == "hopper":
+                backend = "hopper_transient_bf16"
+            else:
+                backend = "torch_transient_bf16"
+        metrics["projection_backend"] = backend
+        return metrics
 
 
 @torch.no_grad()

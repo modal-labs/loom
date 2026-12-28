@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Self, cast
+from typing import TYPE_CHECKING, Self, cast
 
 import torch
 from torch import Tensor, nn
@@ -192,7 +192,12 @@ class GptOss(RoutedModel):
             input_grad = bool(moe.backward)
         return count + head_flops(batch, width, config.vocab_size, input_grad)
 
-    def expert_precision(self, pretrained: bool) -> dict[str, Any]:
-        from .metrics import expert_precision
-
-        return expert_precision(self, pretrained)
+    def expert_precision(self, pretrained: bool) -> dict[str, object]:
+        # The router passes its projection dtype through to top-k softmax.
+        dtype = str(self.decoder_layers()[0].mlp.router.weight.dtype)
+        return {
+            **super().expert_precision(pretrained),
+            "router_weight_dtype": dtype,
+            "router_score_dtype": dtype,
+            "checkpoint_format": "mxfp4_e2m1_e8m0" if pretrained else None,
+        }

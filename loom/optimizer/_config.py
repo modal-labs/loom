@@ -49,6 +49,7 @@ class OptimizerConfig(ABC):
     ) -> torch.optim.Optimizer:
         """Set up sharding and replicas, then build the optimizer for this model."""
         from ..fsdp import local_parameters, shard_model
+        from ..models.mxfp8 import pack_training_weights, training_blocks
         from ..parallelism import expert_shards
         from ..parameter_policy import compressed_gradients
         from .accumulation import configure_gradient_accumulation, full_fine_tuning
@@ -106,33 +107,19 @@ class OptimizerConfig(ABC):
             else any(p.is_cuda for p in params)
         )
         shards = None
-        block_shapes = {}
+        blocks = training_blocks(model) if full else {}
         if full:
-            if getattr(model, "mxfp8_training", False):
-                from ..block_scaled_tensor import MXFP8Parameter
-                from ..models.mxfp8 import training_weights
-
-                block_shapes = {
-                    p: MXFP8Parameter.tile_shape for p in training_weights(model)
-                }
             shards = optimizer_shards(
                 model,
                 params,
                 owners,
                 compressed_gradients(model),
-                block_shapes=block_shapes,
+                block_shapes=blocks,
             )
         setup = _Setup(lr, groups, owners, shards, cuda, offload if cuda else 0.0)
         optimizer = self._build(model, setup)
-        if block_shapes:
-            from ..models.mxfp8 import pack_training_weights
-            from .adam import AdamW
-
-            if not isinstance(optimizer, AdamW):
-                raise TypeError(
-                    "Packed MXFP8 training requires Loom AdamW or MuonAdamW"
-                )
-            pack_training_weights(model, block_shapes, optimizer)
+        if blocks:
+            pack_training_weights(model, blocks, optimizer)
         return optimizer
 
     @abstractmethod

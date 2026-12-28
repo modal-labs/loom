@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from ..block_scaled_tensor import BlockScaledTensor, MXFP8Parameter
+from ..block_scaled_tensor import BlockScaledTensor
 from ..hardware import training_gpu_family
 from ..numerics import DType
 from .autograd import Function, FunctionCtx
@@ -107,7 +107,7 @@ class _Linear(Function):
         if not x.numel():
             return x.new_empty((0, weight.size(0)))
         with torch.cuda.device(x.device):
-            if isinstance(weight, MXFP8Parameter):
+            if isinstance(weight, BlockScaledTensor):
                 values, sw = weight.blocks, weight.gemm_scales()
                 # Keep the logical parameter so FSDP can reshard between passes.
                 saved, st = weight, None
@@ -146,7 +146,7 @@ class _Linear(Function):
             if need_dx:
                 assert qy is not None and sy is not None
                 assert weight is not None
-                if isinstance(weight, MXFP8Parameter):
+                if isinstance(weight, BlockScaledTensor):
                     values, st = weight.blocks, weight.gemm_scales(transpose=True)
                 else:
                     assert st is not None
