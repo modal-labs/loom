@@ -94,6 +94,31 @@ def test_packed_column_shard_is_a_view() -> None:
         weight.narrow(1, 16, 64)
 
 
+def test_gpt_oss_expert_storage_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loom._testing import build_test_gpt_oss
+
+    model = build_test_gpt_oss(lora_rank=0, dtype=torch.bfloat16)
+    monkeypatch.setattr("loom.models.mxfp8.training_gpu_family", lambda _: "blackwell")
+    configure_mxfp8_training(model, enabled=True)
+    dense = model.expert_precision(pretrained=True)
+    elements = dense["logical_projection_elements"]
+    assert dense["resident_dtype"] == DType.BF16
+    assert dense["resident_projection_bytes"] == 2 * elements
+
+    bank = model.expert_banks()[0]
+    fallback = deepcopy(bank.down_proj)
+    training_optimizer(model, torch.device("cpu"), 1e-3)
+    packed = model.expert_precision(pretrained=True)
+    assert packed["resident_dtype"] == DType.MXFP8
+    assert packed["resident_projection_bytes"] == elements + elements // 1024
+
+    bank.down_proj = fallback
+    mixed = model.expert_precision(pretrained=True)
+    assert mixed["resident_dtype"] == (DType.MXFP8, DType.BF16)
+    codes = elements - fallback.numel()
+    assert mixed["resident_projection_bytes"] == codes + codes // 1024 + fallback.nbytes
+
+
 def test_mxfp8_requires_full_training() -> None:
     model = build_model("qwen3.5-4b", device="meta", weights="pretrained", lora_rank=8)
     with pytest.raises(ValueError, match="without LoRA"):
