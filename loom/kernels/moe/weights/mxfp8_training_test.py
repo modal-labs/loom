@@ -203,8 +203,9 @@ def test_packed_tokens_match_grouped_cast() -> None:
 
 
 def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
-    from loom import BlockScaledTensor, DType
+    from loom.block_scaled_tensor import MXFP8Parameter
     from loom.kernels.blockscaled import MXFP8Buffers, convert
+    from loom.kernels.moe.weights.mxfp8_training import _weight_operand
 
     torch.manual_seed(94)
     w = torch.randn(2, 128, 192, device="cuda")
@@ -214,7 +215,13 @@ def test_weight_reuses_codes_and_tile_scale_in_both_orientations() -> None:
     recast, scales, _ = convert(w.mT, MXFP8Buffers.empty(w.mT.shape, w.mT.device))
     assert torch.equal(recast.view(torch.uint8), q.view(torch.uint8).mT)
     assert torch.equal(scales, st)
-    compact = BlockScaledTensor.quantize(w, DType.MXFP8, block_shape=(32, 32))
+    compact = MXFP8Parameter.pack(w)
+    for transpose in (False, True):
+        packed = _weight_operand(compact, None, transpose=transpose)
+        assert packed.qdata.is_set_to(
+            compact.blocks if transpose else compact.blocks.mT
+        )
+        assert torch.equal(packed.scale.view(torch.uint8), st if transpose else s)
     assert torch.equal(q.view(torch.uint8), compact.blocks.view(torch.uint8))
     n, k = w.shape[1:]
 
@@ -358,6 +365,7 @@ def test_peer_reloads_mxfp8_weights_for_backward(peer_store: str) -> None:
 def _checkpoint_worker(rank: int, store: str) -> None:
     from torch import Tensor
 
+    from loom.block_scaled_tensor import MXFP8Parameter
     from loom.kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
     from loom.kernels.rounding import RoundingKey
     from loom.layers import MoEWorkspace, build_moe_plan, run_moe
@@ -394,10 +402,7 @@ def _checkpoint_worker(rank: int, store: str) -> None:
         )
 
     w1, w2 = sample(e, 2 * i, h), sample(e, h, i)
-    banks = (
-        MXFP8TrainingWeight(w1, grad_key=key.site("gate")),
-        MXFP8TrainingWeight(w2, grad_key=key.site("down")),
-    )
+    w1.grad_dtype = w2.grad_dtype = torch.float32
     x = sample(t, h)
     dy = torch.randn_like(x)
     logits = torch.randn(t, 2 * e, device=dev)
@@ -407,6 +412,10 @@ def _checkpoint_worker(rank: int, store: str) -> None:
     scores = torch.rand(t, k, device=dev, requires_grad=True)
 
     def step(choices: Tensor, depth: int = 1) -> tuple[Tensor, ...]:
+        banks = (
+            MXFP8TrainingWeight(w1, grad_key=key.site("gate")),
+            MXFP8TrainingWeight(w2, grad_key=key.site("down")),
+        )
         out = x
         for _ in range(depth):
             out = run_moe(plan, out, choices, scores, *banks)
@@ -431,6 +440,12 @@ def _checkpoint_worker(rank: int, store: str) -> None:
             assert bound * k > plan._peer.gate_chunk_rows
             chain = step(changed, 3)
             plan._peer.gate_chunk_rows = None
+            check_same(chain, step(changed, 3))
+
+            # Read the same codes in both GEMM orientations, including guest experts.
+            w1, w2 = (
+                MXFP8Parameter.pack(w.detach()).requires_grad_() for w in (w1, w2)
+            )
             check_same(chain, step(changed, 3))
     finally:
         plan.close()

@@ -388,6 +388,8 @@ class PeerDown(Function):
         scales = None
         if mx is not None:
             assert isinstance(bank, Tensor) and residual is None
+            # Backward reads the trainable codes directly, including after FSDP.
+            saved_weight, ctx.load_bank = bank, None
             inputs, weight, rows, scales = mx.pack_down(
                 act, bank, cu, save_vertical=ctx.needs_input_grad[3] and not replay
             )
@@ -397,17 +399,16 @@ class PeerDown(Function):
                 cu,
                 bank if isinstance(bank, NativePeerWeight) else _values(bank),
             )
+            if isinstance(bank, NativePeerWeight):
+                ctx.load_bank = bank.for_backward()
+            else:
+                # Only frozen packed weights need a decoder on replay.
+                saved_weight, decoder = split_weight(bank)
+                ctx.load_bank = decoder.dequantize if decoder is not None else None
         out = scatter(
             inputs, weight, cu, routes.source, plan, residual=residual, bias=bias
         )
         del weight
-        if isinstance(bank, NativePeerWeight):
-            ctx.load_bank = bank.for_backward()
-        else:
-            # FSDP may reshard after forward. Keep only the decoder for a
-            # frozen packed weight and use saved-tensor hooks for dense banks.
-            saved_weight, decoder = split_weight(bank)
-            ctx.load_bank = decoder.dequantize if decoder is not None else None
         if replay:
             reduced, down_b, lora_cu, saved_input = replay
             # Reconstructing from MXFP8 can change FP4 rounding and hence dScores.

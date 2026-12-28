@@ -37,32 +37,32 @@ if TYPE_CHECKING:
 def _weight_operand(
     master: Tensor, replicas: _Replicas | None, *, transpose: bool = False
 ) -> BlockScaledOperand:
-    values = master.blocks if isinstance(master, MXFP8Parameter) else master
-    if transpose:
-        values = values.mT
+    # The same symmetric buffer receives dW, potentially in FP32.
+    min_bytes = master.numel() * (master.grad_dtype or torch.float32).itemsize
+    if isinstance(master, MXFP8Parameter):
+        # Keep the codes in storage order. Only the scale layout changes for dX.
+        codes = master.blocks
+        scales = master.gemm_scales(transpose=transpose)
+        if replicas is not None:
+            codes, scales = replicas.stage(
+                "parameters", (codes, scales), min_bytes=min_bytes
+            )
+        return operand(codes if transpose else codes.mT, scales, -2)
+
+    values = master.mT if transpose else master
     if replicas is None:
-        if isinstance(master, MXFP8Parameter):
-            return MXFP8Buffers(
-                values.contiguous(), master.gemm_scales(transpose=transpose)
-            ).operand()
         return convert(
             values, MXFP8Buffers.empty(values.shape, values.device)
         ).operand()
 
     def cast(parts: list[Tensor]) -> None:
-        if isinstance(master, MXFP8Parameter):
-            parts[0].copy_(values)
-            parts[1].copy_(master.gemm_scales(transpose=transpose))
-        else:
-            convert(values, MXFP8Buffers(*parts))
+        convert(values, MXFP8Buffers(*parts))
 
-    # The same symmetric buffer receives dW, potentially in FP32.
-    grad_dtype = master.grad_dtype or torch.float32
     staged = replicas.stage(
         "parameters",
         cast,
         layout=MXFP8Buffers.layout(values.shape),
-        min_bytes=values.numel() * grad_dtype.itemsize,
+        min_bytes=min_bytes,
     )
     return MXFP8Buffers(*staged).operand()
 
@@ -143,7 +143,6 @@ class MXFP8ProjectionState:
             dx = dw = None
             if need_dx:
                 assert master is not None and qy is not None and sy is not None
-                # Recasting a transposed 32x32 tile preserves its codes and scale.
                 adjoint = _weight_operand(master, self.replicas, transpose=True)
                 if plan is None:
                     dx = gemm(
@@ -156,7 +155,7 @@ class MXFP8ProjectionState:
                     parts = qy, sy.view(torch.float8_e8m0fnu), None
                     dx = scatter(parts, adjoint, cu, source, plan)
                     del parts
-                # Release the transposed weight cast before allocating dW.
+                # Release the dX operands before allocating dW.
                 del adjoint, qy, sy
             if need_dw:
                 assert vy is not None and ys is not None
@@ -313,7 +312,7 @@ class MXFP8TrainingWeight:
     Pass two such banks to loom.layers.run_moe. The same master can be
     shared across calls, and the returned gradient accumulates on that tensor.
     No quantized state can outlive an optimizer update. Frozen masters skip
-    saved vertical X and dW. Only dX materializes the weight transpose.
+    saved vertical X and dW. Packed banks reuse the same codes for forward and dX.
     With grad_key, both dY orientations use independent stochastic rounding.
     """
 
