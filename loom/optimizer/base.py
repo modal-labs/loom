@@ -209,6 +209,8 @@ class Optimizer(torch.optim.Optimizer, ABC):
                         "Loom optimizers do not support differentiable updates"
                     )
                 active = [p for p in group["params"] if p.grad is not None]
+                if not active or self._step_resident(group, active):
+                    continue
                 # Bound staging to a bucket or one large leaf.
                 for replicas, params in self._buckets(group, active):
                     copies = self._update(group, params)
@@ -241,6 +243,10 @@ class Optimizer(torch.optim.Optimizer, ABC):
                     self._writeback
                 )
         return loss
+
+    def _step_resident(self, group: dict, params: list[Tensor]) -> bool:
+        """Return True if the group was updated directly without staging."""
+        return False
 
     def _buckets(
         self, group: dict, params: list[Tensor]

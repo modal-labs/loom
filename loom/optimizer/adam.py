@@ -15,7 +15,7 @@ from torch.optim.optimizer import ParamsT
 from ..kernels.rounding import RoundingDraws
 from ..numerics import DType
 from ._config import AdamWConfig
-from .base import Optimizer
+from .base import Optimizer, optimizer_state
 from .sharding import OptimizerShard
 
 
@@ -102,6 +102,62 @@ class AdamW(Optimizer):
                         len(self._draws),
                         expert_offsets.get(p, 0),
                     )
+
+    def _step_resident(self, group: dict, params: list[Tensor]) -> bool:
+        # Resident FP32 adapters can use ATen's multi-tensor kernel directly.
+        # This avoids building buckets and a GPU pointer table in Python.
+        if (
+            self.shards is not None
+            or self.offloaded
+            or self.discard_after_step
+            or self.gradient_multiplier is not None
+            or self.moment_dtype != DType.FP32
+            or not group["fused"]
+            or group["amsgrad"]
+            or getattr(self, "found_inf", None) is not None
+            or getattr(self, "grad_scale", None) is not None
+        ):
+            return False
+        device = params[0].device
+        if device.type != "cuda":
+            return False
+        grads = []
+        for p in params:
+            g = p.grad
+            assert g is not None
+            if (
+                isinstance(p, DTensor)
+                or p.device != device
+                or p.dtype != torch.float32
+                or g.dtype != torch.float32
+                or not p.is_contiguous()
+                or not g.is_contiguous()
+            ):
+                return False
+            grads.append(g)
+        states = []
+        for p in params:
+            if not (state := self.state.get(p)):
+                self.state[p] = state = optimizer_state(p, group, master=False)
+            states.append(state)
+        steps = [s["step"] for s in states]
+        torch._foreach_add_(steps, 1)
+        torch._fused_adamw_(
+            params,
+            grads,
+            [s["exp_avg"] for s in states],
+            [s["exp_avg_sq"] for s in states],
+            [],
+            steps,
+            amsgrad=False,
+            lr=group["lr"],
+            beta1=group["betas"][0],
+            beta2=group["betas"][1],
+            weight_decay=group["weight_decay"],
+            eps=group["eps"],
+            maximize=group["maximize"],
+        )
+        return True
 
     def _step_group(
         self,
