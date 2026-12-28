@@ -38,7 +38,8 @@ from .adapters import AdapterSlot, agree_on_adapter
 from .layers import LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.lora_config import LoRAConfig
-from .optimizer.adam import AdamW, optimizer_state, validate_checkpoint_optimizer
+from .optimizer import AdamW, optimizer_state
+from .optimizer.adam import validate_checkpoint_optimizer
 from .parallelism import ExpertParallel, expert_shards
 
 _PEFT_FILES = ("adapter_config.json", "adapter_model.safetensors")

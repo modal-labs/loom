@@ -41,8 +41,8 @@ from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
-from .optimizer._config import AdamWConfig, OptimizerConfig, validate_offload_fraction
-from .optimizer.adam import AdamW
+from .optimizer import AdamWConfig, Optimizer, OptimizerConfig
+from .optimizer._config import validate_offload_fraction
 from .parallelism import ExpertParallel, Parallelism, SupportsContextParallel
 
 if TYPE_CHECKING:
@@ -312,7 +312,7 @@ class Trainer:
         self._broadcast_buffers = broadcast_buffers
         self._active = False
         self._group: dist.ProcessGroup | None = None
-        self._optimizer: torch.optim.Optimizer | None = None
+        self._optimizer: Optimizer | None = None
         self._writer: AdapterWriter | None = None
         self.context_group: dist.ProcessGroup | None = None
         self._owns_context_group = False
@@ -405,7 +405,7 @@ class Trainer:
     def _from_prepared(
         cls,
         model: nn.Module,
-        optimizer: torch.optim.Optimizer | None,
+        optimizer: Optimizer | None,
         *,
         context_group: dist.ProcessGroup | None = None,
     ) -> Self:
@@ -419,7 +419,7 @@ class Trainer:
         trainer._bind(optimizer)
         return trainer
 
-    def _bind(self, optimizer: torch.optim.Optimizer | None) -> None:
+    def _bind(self, optimizer: Optimizer | None) -> None:
         from .adapters import parameters_by_slot
 
         self._group = _training_group(self.model)
@@ -442,7 +442,7 @@ class Trainer:
         self._active = True
 
     @property
-    def optimizer(self) -> torch.optim.Optimizer:
+    def optimizer(self) -> Optimizer:
         if not self._active or self._optimizer is None:
             raise RuntimeError(
                 "An active training context with an optimizer is required"
@@ -729,9 +729,8 @@ class Trainer:
             elif active:
                 optimizer.step()
         finally:
-            if isinstance(optimizer, AdamW):
-                # A nonfinite norm can abort before step consumes the scale.
-                optimizer.gradient_multiplier = None
+            # A nonfinite norm can abort before step consumes the scale.
+            optimizer.gradient_multiplier = None
             for p, grad in held:
                 p.grad = grad
             for group, previous in zip(optimizer.param_groups, saved, strict=True):
@@ -953,7 +952,7 @@ def training_optimizer(
     parallelism: Parallelism | None = None,
     optimizer: OptimizerConfig = AdamWConfig(),
     offload_optimizer_state: float = 0.0,
-) -> tuple[nn.Module, torch.optim.Optimizer]:
+) -> tuple[nn.Module, Optimizer]:
     """Shard or register replicas and initialize the requested optimizer."""
     if not isinstance(optimizer, OptimizerConfig):
         raise TypeError("optimizer must be an OptimizerConfig")
@@ -979,10 +978,10 @@ def temporary_update(
     ]
     saved = [p.detach().clone() for p in params]
     # Keep warmup on the same optimizer path, including any FP32 masters.
-    from .optimizer.adam import fresh_optimizer
+    from .optimizer.base import fresh_optimizer
 
     scratch = fresh_optimizer(optimizer)
-    if isinstance(scratch, AdamW):
+    if isinstance(scratch, Optimizer):
         scratch.discard_after_step = True
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))

@@ -15,6 +15,8 @@ from ..parallelism import Parallelism
 from .sharding import OptimizerShard
 
 if TYPE_CHECKING:
+    from .adam import AdamW
+    from .base import Optimizer
     from .muon import MuonAdamW
 
 
@@ -46,7 +48,7 @@ class OptimizerConfig(ABC):
         broadcast_buffers: bool = True,
         parallelism: Parallelism | None = None,
         offload_optimizer_state: float = 0.0,
-    ) -> torch.optim.Optimizer:
+    ) -> Optimizer:
         """Set up sharding and replicas, then build the optimizer for this model."""
         from ..fsdp import local_parameters, shard_model
         from ..parallelism import expert_shards
@@ -81,7 +83,6 @@ class OptimizerConfig(ABC):
             and getattr(model, "expert_parallel", None) is None
         ):
             _register_replicas(model, broadcast_buffers)
-        # Fused AdamW cannot mix DTensors and ordinary tensors in one call.
         # Keep full fine-tuning groups stable across changes to FSDP and EP.
         local = local_parameters(model, layout)
         owners = (
@@ -114,7 +115,7 @@ class OptimizerConfig(ABC):
         return self._build(model, setup)
 
     @abstractmethod
-    def _build(self, model: nn.Module, setup: _Setup) -> torch.optim.Optimizer:
+    def _build(self, model: nn.Module, setup: _Setup) -> Optimizer:
         """Select the update rule for each prepared parameter group."""
 
 
@@ -133,19 +134,9 @@ class AdamWConfig(OptimizerConfig):
     def supports_lora(self) -> bool:
         return self.moment_dtype == DType.FP32
 
-    def _build(self, model: nn.Module, setup: _Setup) -> torch.optim.AdamW:
+    def _build(self, model: nn.Module, setup: _Setup) -> AdamW:
         from .adam import AdamW
 
-        if (
-            setup.shards is None
-            and not setup.offload
-            and not any(
-                AdamW.needs_master(p) for g in setup.groups for p in g["params"]
-            )
-        ):
-            return torch.optim.AdamW(
-                setup.groups, lr=setup.lr, fused=setup.cuda, foreach=False
-            )
         ep = getattr(model, "expert_parallel", None)
         offsets: dict[Tensor, int] | None = None
         if ep is not None and self.moment_dtype == DType.BF16:
