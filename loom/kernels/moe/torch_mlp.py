@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeGuard, TypeIs
+from typing import TYPE_CHECKING, TypeGuard
 
 import torch
 from torch import Tensor
@@ -32,9 +32,8 @@ class ReloadableWeight:
 
 if TYPE_CHECKING:
     from .cute_mlp import ExpertWeight
-    from .weights.blockscaled import NativePeerWeight
     from .weights.fp8_block import FP8BlockWeight
-    from .weights.mxfp8_training import MXFP8TrainingWeight
+    from .weights.mxfp8_training import MXFP8GradKeys
 
     DecodableWeight = BlockScaledTensor | ReloadableWeight | FP8BlockWeight
 
@@ -53,20 +52,28 @@ def split_weight(
     return weight, None
 
 
+class _EmptyCtx(FunctionCtx):
+    gradients: list[tuple[torch.Size, torch.dtype]]
+
+
+class _EmptyExperts(Function):
+    @staticmethod
+    def forward(ctx: _EmptyCtx, rows: Tensor, *params: Tensor) -> Tensor:
+        # Packed weights cannot participate in a dense sum, even on empty slices.
+        ctx.gradients = [(p.shape, p.grad_dtype or torch.float32) for p in params]
+        return rows
+
+    @staticmethod
+    def backward(ctx: _EmptyCtx, grad: Tensor) -> tuple[Tensor, ...]:
+        return grad, *(
+            grad.new_zeros(shape, dtype=dtype) for shape, dtype in ctx.gradients
+        )
+
+
 def empty_expert_output(rows: Tensor, *operands: ExpertWeight | None) -> Tensor:
     """Keep every gradient edge on an idle expert owner without running a GEMM."""
-    out = rows
-    for operand in operands:
-        value = getattr(operand, "master", operand)
-        if isinstance(value, Tensor) and value.requires_grad:
-            out = out + value.narrow(0, 0, 0).sum().to(rows.dtype)
-    return out
-
-
-def is_native_weight(
-    bank: ExpertWeight,
-) -> TypeIs[NativePeerWeight | MXFP8TrainingWeight]:
-    return getattr(bank, "native_blockscaled", False)
+    params = (p for p in operands if isinstance(p, Tensor) and p.requires_grad)
+    return _EmptyExperts.apply(rows, *params)
 
 
 def _packed_mm(rows: Tensor, matrices: Tensor, ends: Tensor) -> Tensor:
@@ -134,8 +141,9 @@ def _activation(
 
 def _reference_projection(rows: Tensor, weight: ExpertWeight, ends: Tensor) -> Tensor:
     from ..grouped_linear import grouped_linear
+    from .weights.blockscaled import NativePeerWeight
 
-    if is_native_weight(weight):
+    if isinstance(weight, NativePeerWeight):
         return weight.project(rows, F.pad(ends, (1, 0)))
     if is_dense_weight(weight):
         return grouped_linear(rows, weight, ends)
@@ -160,6 +168,7 @@ def torch_mlp(
     save_preactivation: DType | None = None,
     gate_up_bias: Tensor | None = None,
     down_bias: Tensor | None = None,
+    mxfp8_grad_keys: MXFP8GradKeys | None = None,
 ) -> Tensor:
     from ..grouped_linear import grouped_linear, shared_adapter_linear
 
@@ -173,7 +182,18 @@ def torch_mlp(
         ids = torch.arange(ends.numel(), device=x.device).repeat_interleave(
             counts, output_size=x.size(0)
         )
-    gu = _reference_projection(x, gate_up, ends)
+
+    def project(rows: Tensor, weight: ExpertWeight, index: int) -> Tensor:
+        if mxfp8_grad_keys is None:
+            return _reference_projection(rows, weight, ends)
+        from .weights.mxfp8_training import mxfp8_project
+
+        assert isinstance(weight, Tensor)
+        return mxfp8_project(
+            rows, weight, F.pad(ends, (1, 0)), grad_key=mxfp8_grad_keys[index]
+        )
+
+    gu = project(x, gate_up, 0)
     if gate_up_bias is not None:
         gu = gu + _bias_rows(gate_up_bias, ids).to(gu.dtype)
     deltas = da = None
@@ -190,7 +210,7 @@ def torch_mlp(
         )
     else:
         act = _activation(gu, *(deltas or (None, None)), activation)
-    y = _reference_projection(act, down, ends)
+    y = project(act, down, 1)
     if down_bias is not None:
         y = y + _bias_rows(down_bias, ids).to(y.dtype)
     if da is not None:

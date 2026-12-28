@@ -32,7 +32,6 @@ from .routing.gather import gather_sum
 from .routing.rows import DispatchRows, ExpertRoutes
 from .torch_mlp import is_dense_weight, split_weight
 from .weights.blockscaled import NativePeerWeight
-from .weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from quack.gemm_config import GemmConfig
@@ -42,6 +41,7 @@ if TYPE_CHECKING:
     from .peer.native import NativePeerPlan
     from .peer.projection import PackedRows
     from .torch_mlp import DecodableWeight
+    from .weights.mxfp8_training import MXFP8ProjectionState
 
 
 class ExpertLoRA(NamedTuple):
@@ -73,6 +73,7 @@ def project_gate_up(
     save: DType | None,
     *,
     lora: ExpertLoRA | None,
+    mx: MXFP8ProjectionState | None = None,
     bias: Tensor | None,
     config: GemmConfig | None = None,
     expert_ids: Tensor | None = None,
@@ -88,10 +89,17 @@ def project_gate_up(
     # A supplied expert ID vector means the caller uses a separate bias
     # operation, unless we can fuse the whole activation.
     fused_bias = bias if expert_ids is None else None
-    if routes is None:
+    if mx is not None:
+        assert isinstance(bank, Tensor)
+        # Without route checkpointing, save the expanded rows for dW.
+        if routes is not None and peer is None and not routes.checkpoint(save):
+            x = DispatchRows.apply(
+                x, routes.source // routes.topk, routes.dest, routes.topk
+            )
+            routes = None
+        pre = mx.project(x, bank, cu, routes=routes)
+    elif routes is None:
         pre = _project_bank(x, bank, cu, config)
-    elif isinstance(bank, MXFP8TrainingWeight):
-        pre = MXFP8GateUp.apply(x, routes, cu, bank, save)
     elif is_dense_weight(bank) and (
         bank.requires_grad or (peer is not None and peer.reload is not None)
     ):
@@ -418,26 +426,3 @@ class BF16GateUp(Function):
                 rows = regather_rows(rows, index, topk=ctx.topk, plan=ctx.peer.route)
             dw, db = weight_grads(grad, rows, cu, ctx.needs_input_grad[4])
         return dx, None, None, dw, db, None, None
-
-
-class MXFP8GateUp:
-    """Train expert master weights with MXFP8 GEMMs and no expert LoRA.
-
-    Checkpointed routes can pack a token once before its experts gather it.
-    Backward rebuilds the weight-gradient input from the original BF16 tokens
-    because its scaling groups follow expert boundaries.
-    """
-
-    @staticmethod
-    def apply(
-        x: Tensor,
-        routes: ExpertRoutes,
-        cu: Tensor,
-        bank: MXFP8TrainingWeight,
-        save: DType | None,
-    ) -> Tensor:
-        if routes.peer is not None or routes.checkpoint(save):
-            return bank.project(x, cu, routes=routes)
-        source, dest, _, _ = routes
-        rows = DispatchRows.apply(x, source // routes.topk, dest, routes.topk)
-        return bank.project(rows, cu)

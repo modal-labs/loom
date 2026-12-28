@@ -10,37 +10,25 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor
 
-from ..block_scaled_tensor import BlockScaledTensor
-from ..kernels.moe.torch_mlp import ReloadableWeight, is_dense_weight
+from ..kernels.moe.torch_mlp import ReloadableWeight
 from ..kernels.moe.weights.blockscaled import NativePeerWeight
 from ..kernels.moe.weights.fp8_block import FP8BlockWeight
-from ..kernels.moe.weights.mxfp8_training import MXFP8TrainingWeight
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
 
     from ..kernels.moe.cute_mlp import ExpertWeight
     from ..kernels.moe.routing.rows import ExpertOutputNorm
-
-
-def _master(w: ExpertWeight | None) -> Tensor | None:
-    return w if is_dense_weight(w) else getattr(w, "master", None)
+    from ..kernels.moe.weights.mxfp8_training import MXFP8GradKeys
 
 
 def _same_operand(a: ExpertWeight, b: ExpertWeight) -> bool:
     if a is b:
         return True
-    a_tensor, b_tensor = _master(a), _master(b)
-    if a_tensor is not None and b_tensor is not None:
+    if isinstance(a, Tensor) and isinstance(b, Tensor):
         # A transposed parameter can be a fresh view on each forward.
-        return (
-            type(a) is type(b)
-            and a_tensor.dtype == b_tensor.dtype
-            and a_tensor.is_set_to(b_tensor)
-        )
-    if isinstance(a, (FP8BlockWeight, BlockScaledTensor)) and isinstance(
-        b, (FP8BlockWeight, BlockScaledTensor)
-    ):
+        return type(a) is type(b) and a.dtype == b.dtype and a.is_set_to(b)
+    if isinstance(a, FP8BlockWeight) and isinstance(b, FP8BlockWeight):
         if a.format != b.format:
             return False
         lhs, rhs = a.parts, b.parts
@@ -69,6 +57,7 @@ class ExpertWeights:
     gate_up_bias: Tensor | None
     down_bias: Tensor | None
     output_norm: ExpertOutputNorm | None = None
+    mxfp8_grad_keys: MXFP8GradKeys | None = None
 
     @property
     def norm_eps(self) -> float | None:
@@ -81,8 +70,8 @@ class ExpertWeights:
     def parameters(self) -> tuple[Tensor, ...]:
         return tuple(
             p
-            for operand in (self.gate_up, self.down, *self.vectors())
-            if (p := _master(operand)) is not None and p.requires_grad
+            for p in (self.gate_up, self.down, *self.vectors())
+            if isinstance(p, Tensor) and p.requires_grad
         )
 
     def map_weights(
@@ -97,26 +86,25 @@ class ExpertWeights:
             leaf(self.gate_up_bias) if self.gate_up_bias is not None else None,
             leaf(self.down_bias) if self.down_bias is not None else None,
             norm._replace(weight=leaf(norm.weight)) if norm is not None else None,
+            self.mxfp8_grad_keys,
         )
 
     def for_capture(self) -> ExpertWeights:
         # Preserve storage, but do not reuse the AccumulateGrad nodes created
         # on the training stream during discovery.
-        def leaf(t: Tensor) -> Tensor:
-            return t.detach().requires_grad_(t.requires_grad)
+        return self.map_weights(
+            lambda w: _leaf(w) if isinstance(w, Tensor) else w, _leaf
+        )
 
-        def operand(w: ExpertWeight) -> ExpertWeight:
-            if isinstance(w, MXFP8TrainingWeight):
-                return _with_master(w, leaf(w.master))
-            return leaf(w) if isinstance(w, Tensor) else w
-
-        return self.map_weights(operand, leaf)
-
-    def matches(self, other: ExpertWeights) -> bool:
-        # Base experts must keep the addresses used during capture.
-        return (
-            self.norm_eps == other.norm_eps
-            and _same_operand(self.gate_up, other.gate_up)
+    def matches(self, other: ExpertWeights, *, staged: bool = False) -> bool:
+        # Dense shards can run either BF16 or MXFP8 on the same storage.
+        if (self.mxfp8_grad_keys is None) != (other.mxfp8_grad_keys is None):
+            return False
+        if self.norm_eps != other.norm_eps:
+            return False
+        # Staged graphs copy weights into the captured addresses on every call.
+        return staged or (
+            _same_operand(self.gate_up, other.gate_up)
             and _same_operand(self.down, other.down)
             and all(
                 a is b for a, b in zip(self.vectors(), other.vectors(), strict=True)
@@ -124,14 +112,19 @@ class ExpertWeights:
         )
 
 
-def _with_master(bank: MXFP8TrainingWeight, master: Tensor) -> MXFP8TrainingWeight:
+def _leaf(p: Tensor, *, clone: bool = False) -> Tensor:
+    leaf = p.detach()
+    if clone:
+        leaf = leaf.clone()
+    leaf.requires_grad_(p.requires_grad)
     # detach() drops a BF16 projection's FP32 gradient override.
-    master.grad_dtype = bank.master.grad_dtype
-    return MXFP8TrainingWeight(master, grad_key=bank.grad_key)
+    if p.requires_grad:
+        leaf.grad_dtype = p.grad_dtype
+    return leaf
 
 
-def _leaf(p: Tensor) -> Tensor:
-    return p.detach().clone().requires_grad_(p.requires_grad)
+def _buffer_leaf(p: Tensor) -> Tensor:
+    return _leaf(p, clone=True)
 
 
 def _operand(op: BlockScaledOperand) -> BlockScaledOperand:
@@ -142,11 +135,9 @@ def _buffer(bank: ExpertWeight) -> ExpertWeight:
     if isinstance(bank, ReloadableWeight):
         bank = bank.load()
     if isinstance(bank, FP8BlockWeight):
-        return FP8BlockWeight(*map(_leaf, bank.parts))
+        return FP8BlockWeight(*map(_buffer_leaf, bank.parts))
     if isinstance(bank, Tensor):
-        return _leaf(bank)
-    if isinstance(bank, MXFP8TrainingWeight):
-        return _with_master(bank, _leaf(bank.master))
+        return _buffer_leaf(bank)
     if isinstance(bank, NativePeerWeight):
         outer = bank.expert_scales
         return replace(
@@ -166,8 +157,6 @@ def _copy_bank(dst: ExpertWeight, src: ExpertWeight) -> None:
     elif isinstance(dst, FP8BlockWeight) and isinstance(src, FP8BlockWeight):
         for target, source in zip(dst.parts, src.parts, strict=True):
             target.copy_(source)
-    elif isinstance(dst, MXFP8TrainingWeight) and isinstance(src, MXFP8TrainingWeight):
-        dst.master.copy_(src.master)
     elif (
         isinstance(dst, NativePeerWeight)
         and isinstance(src, NativePeerWeight)
@@ -196,15 +185,12 @@ class ExpertStaging:
 
     @torch.no_grad()
     def __init__(self, weights: ExpertWeights) -> None:
-        self.weights = weights.map_weights(_buffer, _leaf)
+        self.weights = weights.map_weights(_buffer, _buffer_leaf)
 
     def for_layer(self, weights: ExpertWeights) -> ExpertWeights:
         """Share tensor addresses across graphs, but keep each layer's rounding sites."""
 
         def bind(buf: ExpertWeight, bank: ExpertWeight) -> ExpertWeight:
-            if isinstance(buf, MXFP8TrainingWeight):
-                assert isinstance(bank, MXFP8TrainingWeight)
-                return MXFP8TrainingWeight(buf.master, grad_key=bank.grad_key)
             if isinstance(buf, NativePeerWeight):
                 assert isinstance(bank, NativePeerWeight)
                 assert bank.weight_format == buf.weight_format
@@ -220,6 +206,7 @@ class ExpertStaging:
             self.weights,
             gate_up=bind(self.weights.gate_up, weights.gate_up),
             down=bind(self.weights.down, weights.down),
+            mxfp8_grad_keys=weights.mxfp8_grad_keys,
         )
 
     @torch.no_grad()

@@ -279,7 +279,7 @@ def _check_peer(
 def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     """A guest must use the owner's freshly gathered, identically rounded adjoint."""
     from ...rounding import RoundingKey
-    from .replicas import ReplicaPool, replicate_experts
+    from .replicas import ReplicaPool, Replicas, replicate_experts
 
     group = dist.group.WORLD
     assert group is not None and group.size() == 2
@@ -301,7 +301,9 @@ def _check_owner_rounding(dev: torch.device, *, stochastic: bool) -> None:
     ref = fresh.materialize_adjoint()
     pool = ReplicaPool(group)
     try:
-        gate, down, *_ = replicate_experts(ids, pool, stale, stale, None, None, None)
+        gate, down, *_ = replicate_experts(
+            Replicas(ids, pool), stale, stale, None, None, None
+        )
         for bank in (down, gate):
             assert isinstance(bank, NativePeerWeight)
             assert bank.weight_format == bank.activation_format == DType.NVFP4
@@ -502,7 +504,7 @@ def _check_bf16(dev: torch.device) -> None:
 
 def _check_transposed_replicas(dev: torch.device) -> None:
     from ..torch_mlp import ReloadableWeight
-    from .replicas import ReplicaPool, replicate_experts
+    from .replicas import ReplicaPool, Replicas, replicate_experts
 
     group = dist.group.WORLD
     assert group is not None
@@ -516,7 +518,7 @@ def _check_transposed_replicas(dev: torch.device) -> None:
     bank = stored[rank].mT
     pool = ReplicaPool(group)
     try:
-        gate, *_ = replicate_experts(ids, pool, bank, bank, None, None, None)
+        gate, *_ = replicate_experts(Replicas(ids, pool), bank, bank, None, None, None)
         assert isinstance(gate, ReloadableWeight)
         staged = gate.dequantize()
         assert staged.is_contiguous()
