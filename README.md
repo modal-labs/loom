@@ -272,7 +272,7 @@ Import `AdamWConfig` and `MuonAdamWConfig` from `loom.optimizer`.
 
 For full fine-tuning, `TrainingConfig(optimizer=MuonAdamWConfig())` or `--optimizer muon` applies Muon to hidden linear and expert projections and AdamW to the remaining weights, including embeddings and the output head. Both share one learning rate. Muon uses five [Polar Express](https://arxiv.org/abs/2505.16932) iterations per matrix, scales the update to match AdamW's RMS and keeps one FP32 momentum buffer.
 
-`--offload-optimizer-state 0.5` keeps about half the FP32 masters and optimizer buffers in pinned host memory between steps. LoRA offloads only moments.
+`--offload-optimizer-state [amount]` keeps a fraction of master weights and optimizer state on pinned host memory between steps. This works with LoRA as well, which only offloads optimizer state.
 
 ### Mixture of experts
 
