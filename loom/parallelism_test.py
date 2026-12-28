@@ -70,7 +70,7 @@ def test_default_dp_follows_torchrun(monkeypatch: pytest.MonkeyPatch) -> None:
     fsdp_args = bench.parse_args()
     assert fsdp_args.parallelism == Parallelism(num_gpus=2, fsdp=2)
     assert fsdp_args.fsdp_reduce_scatter == "fp32"
-    for strategy in ("fp32", "mxfp8_a2a"):
+    for strategy in ("fp32", "bf16_a2a"):
         monkeypatch.setattr(sys, "argv", [*sharded, "--fsdp-reduce-scatter", strategy])
         assert bench.parse_args().fsdp_reduce_scatter == strategy
     monkeypatch.setattr(sys, "argv", [*sharded, "--cp", "2"])

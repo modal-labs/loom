@@ -37,7 +37,7 @@ def add_parallelism_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--fsdp-reduce-scatter",
-        choices=("fp32", "mxfp8_a2a"),
+        choices=("fp32", "bf16_a2a"),
         help="FSDP and ZeRO-1 gradient transport, with FP32 accumulation (default: fp32)",
     )
 

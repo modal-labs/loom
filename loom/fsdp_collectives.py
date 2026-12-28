@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import torch
 import torch.distributed as dist
 from torch import Tensor
@@ -13,38 +11,31 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     ReduceScatter,
 )
 
-from .kernels.mxfp8_wire import pack_mxfp8, reduce_mxfp8, wire_bytes
-
-if TYPE_CHECKING:
-    from .kernels.rounding import RoundingKey
+from .kernels.bf16_grad import pack_bf16, reduce_bf16
+from .kernels.rounding import RoundingKey, RoundingStream
 
 
-class MXFP8ReduceScatter(DefaultAllocMixin, ReduceScatter):
-    """Exchange FP32 gradients, compressing spans with a rounding key to MXFP8."""
+class AllToAllReduceScatter(DefaultAllocMixin, ReduceScatter):
+    """Exchange matrix gradients in BF16, keeping other spans in FP32."""
 
     def __init__(self, widths: list[int], keys: list[RoundingKey | None]) -> None:
         self.widths = widths
         self.keys = keys
         self.wire_widths = [
-            wire_bytes(n) if key is not None else n * torch.float32.itemsize
+            n * (torch.bfloat16 if key is not None else torch.float32).itemsize
             for n, key in zip(widths, keys, strict=True)
         ]
 
     @classmethod
     def from_fsdp(
         cls, shards: list[tuple[int, bool]], key: RoundingKey, site: str
-    ) -> MXFP8ReduceScatter:
-        # FSDP packs a fixed set of gradients. Adjacent MXFP8 shards can share
-        # a launch if no block of 32 values straddles a parameter boundary.
+    ) -> AllToAllReduceScatter:
+        # FSDP packs a fixed set of gradients, so adjacent spans can share a key.
         # ZeRO-1 supplies per-parameter keys because its active set can change.
         widths: list[int] = []
         keys: list[RoundingKey | None] = []
         for n, compress in shards:
-            if (
-                widths
-                and (keys[-1] is not None) == compress
-                and (not compress or widths[-1] % 32 == 0)
-            ):
+            if widths and (keys[-1] is not None) == compress:
                 widths[-1] += n
             else:
                 keys.append(key.site(f"{site}:{len(keys)}") if compress else None)
@@ -57,13 +48,22 @@ class MXFP8ReduceScatter(DefaultAllocMixin, ReduceScatter):
                 "Expected an FP32 buffer matching the static wire layout. All managed "
                 "trainable parameters must participate in gradient reduction."
             )
-        pieces = [
-            pack_mxfp8(part, key=key) if key is not None else part.view(torch.uint8)
-            for part, key in zip(
-                tensor.view(rows, -1).split(self.widths, dim=1), self.keys, strict=True
-            )
-        ]
-        return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=1)
+        send = tensor.new_empty((rows, sum(self.wire_widths)), dtype=torch.uint8)
+        for part, target, key in zip(
+            tensor.view(rows, -1).split(self.widths, dim=1),
+            send.split(self.wire_widths, dim=1),
+            self.keys,
+            strict=True,
+        ):
+            if key is None:
+                target.copy_(part.view(torch.uint8))
+            else:
+                pack_bf16(
+                    part,
+                    key.draws(RoundingStream.GRAD_REDUCE_SCATTER),
+                    out=target.view(torch.bfloat16),
+                )
+        return send
 
     def __call__(
         self,
@@ -74,7 +74,9 @@ class MXFP8ReduceScatter(DefaultAllocMixin, ReduceScatter):
         async_op: bool = False,
     ) -> None:
         if op != dist.ReduceOp.SUM:
-            raise ValueError("MXFP8 reduce-scatter requires SUM with FSDP post-scaling")
+            raise ValueError(
+                "All-to-all reduce-scatter requires SUM with FSDP post-scaling"
+            )
         send = self._pack(input_tensor, group.size())
         received = torch.empty_like(send)
         dist.all_to_all_single(received, send, group=group)
@@ -85,9 +87,9 @@ class MXFP8ReduceScatter(DefaultAllocMixin, ReduceScatter):
             strict=True,
         ):
             if key is not None:
-                reduce_mxfp8(part, target)
+                reduce_bf16(part.view(torch.bfloat16), target)
             else:
-                # The preceding MXFP8 bytes can leave FP32 rows misaligned.
+                # Preceding compressed bytes can leave FP32 rows misaligned.
                 if part.storage_offset() % 4 or part.stride(0) % 4:
                     part = part.clone(memory_format=torch.contiguous_format)
                 target.copy_(part.view(torch.float32).sum(0))
@@ -100,7 +102,7 @@ def install_fsdp_collectives(
     key: RoundingKey,
     module_name: str = "",
 ) -> None:
-    """Install MXFP8 gradient reduction for the selected post-shard DTensors."""
+    """Install all-to-all reduction for the selected post-shard DTensors."""
     # Only the internal parameter group exposes the exact packing order
     # and padding on uneven shards.
     for i, group in enumerate(module._get_fsdp_state()._fsdp_param_groups):
@@ -113,9 +115,9 @@ def install_fsdp_collectives(
         if any(compress for _, compress in shards):
             if key.device != group.device:
                 raise ValueError(
-                    "MXFP8 reduce-scatter needs a RoundingKey on the model device"
+                    "All-to-all reduce-scatter needs a RoundingKey on the model device"
                 )
             module.set_force_sum_reduction_for_comms(True)
             module.set_custom_reduce_scatter(
-                MXFP8ReduceScatter.from_fsdp(shards, key, f"fsdp:{module_name}:{i}")
+                AllToAllReduceScatter.from_fsdp(shards, key, f"fsdp:{module_name}:{i}")
             )

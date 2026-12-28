@@ -245,6 +245,8 @@ EP requires mutual GPU peer access within each group. On two separate eight-GPU 
 
 For full fine-tuning, Loom automatically shards optimizer state across FSDP replicas (ZeRO-1). On two eight-GPU hosts, `--ep 8 --fsdp 8` shards FP32 master weights and AdamW moments across both hosts while keeping compute weights local to each host.
 
+FSDP and ZeRO-1 reduce gradients in FP32 by default. With `--fsdp-reduce-scatter bf16_a2a`, Loom stochastically rounds matrix gradients to BF16 for all-to-all exchange and sums them in FP32.
+
 ### Activation checkpointing
 
 `--activation-checkpointing` applies to every decoder layer. Training and benchmarks default to `preact_mxfp8` ([`ActivationCheckpointing.PREACT_MXFP8`](loom/train.py)).

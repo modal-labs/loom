@@ -118,7 +118,7 @@ def _shard_unit(
         mesh=mesh,
         ignored_params=ignored,
         shard_placement_fn=placement,
-        # Sum in FP32 before rounding into BF16 gradient buffers. The MXFP8 hook
+        # Sum in FP32 before rounding into BF16 gradient buffers. The all-to-all hook
         # quantizes only for transport and returns an FP32 shard.
         mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.float32),
         reshard_after_forward=True,
@@ -233,12 +233,12 @@ def shard_model(
     if hasattr(model, "expert_row_counts"):
         register_fsdp_forward_method(model, "expert_row_counts")
     setattr(model, "loom_parallelism", layout)
-    if getattr(model, "_mxfp8_gradients", None):
+    if getattr(model, "_compressed_gradients", None):
         from .fsdp_collectives import install_fsdp_collectives
         from .kernels.rounding import model_rounding_key
-        from .parameter_policy import mxfp8_gradients
+        from .parameter_policy import compressed_gradients
 
-        compressed = mxfp8_gradients(model)
+        compressed = compressed_gradients(model)
         key = model_rounding_key(model)
         for name, module in model.named_modules():
             if isinstance(module, FSDPModule):
