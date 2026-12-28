@@ -270,12 +270,11 @@ Full fine-tuning and LoRA both accumulate parameter gradients in FP32, including
 
 Import `AdamWConfig` and `MuonAdamWConfig` from `loom.optimizer`.
 
-`AdamWConfig()` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamWConfig(moment_dtype=DType.BF16))` or `--optimizer-moment-dtype bf16` to stochastically round both moments after each FP32 update. This saves four bytes per parameter. LoRA requires FP32 moments.
+`AdamWConfig()` uses FP32 moments by default. For full fine-tuning, set `TrainingConfig(optimizer=AdamWConfig(moment_dtype=DType.BF16))` or `--optimizer-moment-dtype bf16` to stochastically round both moments after each FP32 update.
 
-For full fine-tuning, `TrainingConfig(optimizer=MuonAdamWConfig())` or `--optimizer muon` applies Muon to hidden linear and expert projections and AdamW to the remaining weights, including embeddings and the output head. Both share one learning rate. Muon uses five [Polar Express](https://arxiv.org/abs/2505.16932) iterations per matrix, scales the update to match AdamW's RMS and keeps one FP32 momentum buffer. AdamW moments also stay in FP32.
+For full fine-tuning, `TrainingConfig(optimizer=MuonAdamWConfig())` or `--optimizer muon` applies Muon to hidden linear and expert projections and AdamW to the remaining weights, including embeddings and the output head. Both share one learning rate. Muon uses five [Polar Express](https://arxiv.org/abs/2505.16932) iterations per matrix, scales the update to match AdamW's RMS and keeps one FP32 momentum buffer.
 
 `--offload-optimizer-state 0.5` keeps about half the FP32 masters and optimizer buffers in pinned host memory between steps. LoRA offloads only moments.
-The default is `0`. The bare flag means `1`.
 
 ### Mixture of experts
 
