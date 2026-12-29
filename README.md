@@ -6,7 +6,7 @@ It supports supervised fine-tuning and reinforcement learning for large MoE mode
 
 <p align="center">
   <a href=".github/assets/loom-training-performance-mfu.png" title="View the full chart with model FLOP utilization (MFU)">
-    <img src=".github/assets/loom-training-performance.png" width="840" alt="Loom achieved 1.22× to 10.24× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.">
+    <img src=".github/assets/loom-training-performance.png" width="800" alt="Loom achieved 1.26× to 10.31× Megatron’s throughput per GPU across 11 LoRA and full fine-tuning benchmarks. Peak memory varied by model.">
   </a><br>
   <sup><em>Performance comparison of Loom with Megatron. See the <a href="loom/models/README.md">models page</a> for a full list of supported models.</em></sup>
 </p>
@@ -81,7 +81,7 @@ We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](
   <sup><em>Every five steps, we ran four attempts per Hard51 task. Faint lines show raw values.</em></sup>
 </p>
 
-Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With 64k-token sequences on 32 GB200s, Loom fine-tunes GLM-5.3-Flash at [7.38× Megatron-Core's throughput](https://github.com/modal-labs/loom/pull/182).
+Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With [64k-token sequences on 32 GB200s](https://github.com/modal-labs/loom/pull/182), Loom fine-tunes GLM-5.3-Flash at [7.73× Megatron-Core's throughput](.github/assets/loom-training-performance-mfu.png).
 
 ### Multiple LoRA adapters
 
@@ -237,7 +237,7 @@ Each pair used the same host and training state with graphs resident. Peak HBM s
 
 ### Parallelism
 
-Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This follows a common [minimal design](https://le.qun.ch/en/blog/2026/12/10/lotus-2611-agentsys/#slide-34-minimal-by-construction) in LLM training framework design.
+Loom only implements three kinds of parallelism: `cp`, `ep`, and `fsdp`. This minimal design is inspired by other recent LLM training frameworks (see [Lequn Chen's talk](https://le.qun.ch/en/blog/2026/12/10/lotus-2611-agentsys/#slide-34-minimal-by-construction)).
 
 EP requires mutual GPU peer access within each group. On two separate eight-GPU hosts, use `--ep 8 --fsdp 16` to keep routing within each host and shard expert weights across hosts. EP also uses a [MoonEP-style planner](loom/kernels/moe/peer/placement.py) to balance expert assignments across ranks without requiring a capacity factor.
 
