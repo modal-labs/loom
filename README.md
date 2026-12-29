@@ -81,7 +81,7 @@ We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](
   <sup><em>Every five steps, we ran four attempts per Hard51 task. Faint lines show raw values.</em></sup>
 </p>
 
-Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With [64k-token sequences on 32 GB200s](https://github.com/modal-labs/loom/pull/182), Loom fine-tunes GLM-5.3-Flash at [7.73× Megatron-Core's throughput](.github/assets/loom-training-performance-mfu.png).
+Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With 64k-token sequences on 32 GB200s, Loom fine-tunes GLM-5.3-Flash at [7.73× Megatron-Core's throughput](https://github.com/modal-labs/loom/pull/194).
 
 ### Multiple LoRA adapters
 
