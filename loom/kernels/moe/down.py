@@ -15,7 +15,7 @@ from ..activation.gated import gated_activation
 from ..autograd import Function, FunctionCtx
 from ..blockscaled.rows import cast_mxfp8_rows
 from ..grouped_linear import FactorProjection, shared_adapter_linear
-from .capture import project_down_lora
+from .capture import live_moe_rows
 from .cute_mlp import (
     _add_expert_bias,
     _ExpertProjection,
@@ -94,9 +94,7 @@ class _DownLoRA(NamedTuple):
         low = self.reduced
         if low is None:
             low = FactorProjection.apply(x.contiguous(), self.a, self.cu)
-        if self.b.ndim == 2:
-            return low, project_down_lora(low, self.b)
-        return low, shared_adapter_linear(low, self.b, self.cu)
+        return low, shared_adapter_linear(low, self.b, self.cu, live=live_moe_rows())
 
 
 class _CombinePeerCtx(FunctionCtx[Tensor, Tensor, Tensor]):
