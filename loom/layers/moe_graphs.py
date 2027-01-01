@@ -53,7 +53,6 @@ class _Factors:
         self,
         lora: tuple[Tensor, ...],
         variable: bool,
-        gradients: tuple[Tensor, ...] | None = None,
     ) -> None:
         self.variable = variable
         self.mixed = bool(lora) and lora[0].ndim == 3
@@ -66,16 +65,6 @@ class _Factors:
             if variable
             else p.detach()
             for p in lora
-        )
-        # Single-adapter outer reductions run at the original row count.
-        self.grads = (
-            gradients
-            if gradients is not None
-            else tuple(
-                torch.empty_like(p)
-                for p in self.values
-                if not self.deferred or p.ndim == 3
-            )
         )
 
     def stage(self, params: tuple[Tensor, ...]) -> None:
@@ -94,21 +83,16 @@ class _LayerBuffers:
         weights: ExpertWeights,
         factors: _Factors,
         capture: MoECapture,
-        base_grads: tuple[Tensor, ...],
     ) -> None:
         self.weights = weights
         self.factors = factors
         self.capture = capture
         device = capture.live_rows.device
-        self.base_grads = base_grads
         # Capture records addresses. Replay stages every input, including padding.
         n = capture.dy.size(0)
         self.x = torch.empty_like(capture.dy)
         self.ids = torch.empty(n, capture.topk, device=device, dtype=torch.long)
         self.scores = torch.empty_like(self.ids, dtype=torch.float32)
-        self.y = torch.empty_like(self.x)
-        self.dx = torch.empty_like(self.x)
-        self.ds = torch.empty_like(self.scores)
         self.slots = self.ids.new_empty(n)
 
     def forward(self, plan: MoEPlan, n: int) -> tuple[Tensor, tuple[Tensor, ...]]:
@@ -161,6 +145,15 @@ def _borrow(address: int, size: int, device: torch.device) -> Tensor:
     return torch.empty(0, dtype=dtype, device=device).set_(storage)
 
 
+def _borrow_output(t: Tensor) -> Tensor:
+    # Keep the layout of views without pinning the allocation across captures.
+    s = t.untyped_storage()
+    alias = torch._C._construct_storage_from_data_pointer(
+        s.data_ptr(), t.device, s.nbytes()
+    )
+    return t.new_empty(0).set_(alias, t.storage_offset(), t.size(), t.stride())
+
+
 @dataclass(slots=True)
 class _GraphPair:
     layer: _LayerBuffers
@@ -168,6 +161,8 @@ class _GraphPair:
     forward: torch.cuda.CUDAGraph = field(default_factory=torch.cuda.CUDAGraph)
     backward: torch.cuda.CUDAGraph = field(default_factory=torch.cuda.CUDAGraph)
     tape: tuple[Tensor, ...] = ()
+    y: Tensor = field(init=False)
+    grads: tuple[Tensor, ...] = field(init=False)
 
     def stage(
         self,
@@ -197,7 +192,7 @@ class _GraphPair:
         self.stage(x, ids, scores, slots)
         self.layer.factors.stage(lora)
         self.forward.replay()
-        return self.layer.y[: x.size(0)].clone()
+        return self.y[: x.size(0)].clone(memory_format=torch.contiguous_format)
 
     def capture(
         self, plan: MoEPlan, pool: torch.cuda._POOL_HANDLE, stream: torch.cuda.Stream
@@ -209,7 +204,7 @@ class _GraphPair:
         before = {} if recompute else _live_blocks(pool, device)
         with torch.cuda.graph(self.forward, pool=pool, stream=stream):
             y, inputs = layer.forward(plan, n)
-            layer.y[:n].copy_(y.detach())
+        self.y = _borrow_output(y)
         # Release the output unless backward itself retains its storage.
         edge = torch.autograd.graph.get_gradient_edge(y)
         del y
@@ -224,12 +219,7 @@ class _GraphPair:
                 raise RuntimeError("Missing MoE activations in the CUDA graph pool")
         with torch.cuda.graph(self.backward, pool=pool, stream=stream):
             grads = torch.autograd.grad(edge, inputs, layer.capture.dy[:n])
-            for dst, src in zip(
-                (layer.dx[:n], layer.ds[:n], *layer.factors.grads, *layer.base_grads),
-                grads,
-                strict=True,
-            ):
-                dst.copy_(src)
+        self.grads = tuple(_borrow_output(g) for g in grads)
 
 
 class _ReplayCtx(
@@ -289,20 +279,21 @@ class _Replay(Function):
         layer.capture.tape_owner = None
         _stage(layer.capture.dy, dy, graphs.capacity)
         graphs.backward.replay()
-        # A variable bank shares gradient scratch across layers. AccumulateGrad
-        # may also adopt the first incoming gradient as persistent storage.
-        if not factors.deferred:
-            dw = tuple(g.clone() for g in factors.grads)
-        else:
+        # AccumulateGrad can adopt the first gradient as persistent storage.
+        # Copy every escaping result once before the next replay reuses the pool.
+        gx, gs, *weights = graphs.grads
+        dx = gx[:n].clone(memory_format=torch.contiguous_format)
+        ds = gs[:n].clone(memory_format=torch.contiguous_format)
+        dw = tuple(g.clone() for g in weights)
+        if factors.deferred:
+            # Interleave the deferred outer LoRA gradients with the inner ones.
             *source, down = layer.capture.lora_gradients(
                 layer.x[:n], factors.values[0].size(0), ctx.maximum
             )
-            *inner, da = (g.clone() for g in factors.grads)
-            pairs = zip(source, inner, strict=True)
-            dw = (*(g for pair in pairs for g in pair), da, down)
-        dx, ds = layer.dx[:n].clone(), layer.ds[:n].clone()
-        base = (g.clone() for g in layer.base_grads)
-        return None, None, dx, None, ds, None, None, *dw, *base
+            i = len(source)
+            pairs = zip(source, dw[:i], strict=True)
+            dw = (*(g for pair in pairs for g in pair), dw[i], down, *dw[i + 1 :])
+        return None, None, dx, None, ds, None, None, *dw
 
 
 class MoEGraphs:
@@ -366,11 +357,10 @@ class MoEGraphs:
 
     def _factors(self, lora: tuple[Tensor, ...]) -> _Factors:
         # The variable bank is copied into each forward's tape. Fixed factors
-        # alias their leaves. All layers and lengths can reuse gradient scratch.
+        # alias their leaves.
         if self.pending and self.variable:
             return self.pending[0][1]
-        grads = self.pending[0][1].grads if self.pending else None
-        return _Factors(lora, self.variable, grads)
+        return _Factors(lora, self.variable)
 
     def run(
         self,
@@ -476,23 +466,13 @@ class MoEGraphs:
         stream = torch.cuda.Stream(device=self.device)
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream), use_capture(capture):
-            # One weight-gradient scratch per projection, copied out
-            # before a subsequent layer overwrites it.
-            base_grads = tuple(
-                torch.empty(
-                    p.shape, device=p.device, dtype=p.grad_dtype or torch.float32
-                )
-                if p.grad_dtype != p.dtype
-                else torch.empty_like(p)
-                for p in self.pending[0][0].for_capture().parameters()
-            )
             for w, factors in self.pending:
                 if self.layers:
                     layer = copy(self.layers[0])
                     layer.weights = w
                     layer.factors = factors
                 else:
-                    layer = _LayerBuffers(w, factors, capture, base_grads)
+                    layer = _LayerBuffers(w, factors, capture)
                 self.layers.append(layer)
             # Capture largest first so smaller sizes can reuse the same pool.
             sizes = [*range(_SPACING, self.limit, _SPACING), self.limit]
