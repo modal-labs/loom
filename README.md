@@ -272,6 +272,8 @@ Import `AdamWConfig` and `MuonAdamWConfig` from `loom.optimizer`.
 
 For full fine-tuning, `TrainingConfig(optimizer=MuonAdamWConfig())` or `--optimizer muon` applies Muon to hidden linear and expert projections and AdamW to the remaining weights, including embeddings and the output head. Both share one learning rate. Muon uses five [Polar Express](https://arxiv.org/abs/2505.16932) iterations per matrix, scales the update to match AdamW's RMS and keeps one FP32 momentum buffer.
 
+For ZeRO-1 and single-axis FSDP, Muon assigns each split matrix to one rank. Two BF16 all-to-alls assemble its direction and return the update slices. FP32 masters and momentum stay on their original shards. Muon uses CUDA graphs for local matrix math and runs communication outside capture.
+
 `--offload-optimizer-state [amount]` keeps a fraction of master weights and optimizer state on pinned host memory between steps. This works with LoRA as well, which only offloads optimizer state.
 
 ### Mixture of experts

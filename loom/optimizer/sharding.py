@@ -169,10 +169,12 @@ def optimizer_shards(
 
 
 def buckets(
-    params: list[Tensor], shards: dict[Tensor, OptimizerShard] | None
+    params: list[Tensor],
+    shards: dict[Tensor, OptimizerShard] | None,
+    *,
+    limit: int = 128 << 20,
 ) -> Iterator[tuple[dist.ProcessGroup | None, list[Tensor]]]:
     """Bound staging by local bytes, or one large leaf, per group and dtype."""
-    limit = 128 << 20
     if not shards:
         for bucket in torch._utils._take_tensors(params, limit):
             yield None, bucket
