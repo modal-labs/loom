@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,7 +14,7 @@ from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
 from loom import DType, Parallelism, TrainingConfig
 from loom._testing import run_cpu_workers
-from loom.engine import _deterministic_training
+from loom.engine import _deterministic_training, _reduce_and_clip
 from loom.layers.linear import LoRALinear
 from loom.models._testing import process_group
 from loom.models.moe import ExpertBank
@@ -26,7 +27,7 @@ from loom.optimizer import (
     OptimizerConfig,
 )
 from loom.optimizer.muon import _POLAR_EXPRESS, _direction, muon_buckets
-from loom.optimizer.sharding import optimizer_shards
+from loom.optimizer.sharding import local, optimizer_shards
 from loom.train import temporary_update, training_optimizer
 from loom.training_state import TrainingState
 
@@ -278,6 +279,73 @@ def _reshard_worker(rank: int, root: Path) -> None:
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_muon_matches_whole_matrix_across_resharding(tmp_path: Path) -> None:
     run_cpu_workers(_reshard_worker, tmp_path)
+
+
+def _graph_worker(rank: int, store: str) -> None:
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    torch.manual_seed(71 + rank)
+    # Three experts force ZeRO-1 to split projection rows across the two ranks.
+    model = nn.Sequential(
+        nn.Linear(256, 512, dtype=torch.bfloat16, device=device),
+        nn.Linear(256, 512, dtype=torch.bfloat16, device=device),
+        ExpertBank(
+            256, 384, 3, dtype=torch.bfloat16, device=device, zero=True
+        ).requires_grad_(),
+    )
+    reference = deepcopy(model)
+    layout = Parallelism(num_gpus=2)
+    replays: list[torch.cuda.CUDAGraph] = []
+    with (
+        process_group(rank, store, "nccl", device_id=device),
+        _deterministic_training(),
+        torch.cuda.graphs.register_graph_replay_start_hook(replays.append),
+    ):
+        eager = MuonAdamWConfig().build(reference, 1e-3, parallelism=layout)
+        opt = MuonAdamWConfig().build(model, 1e-3, parallelism=layout)
+        pairs = list(zip(model.parameters(), reference.parameters(), strict=True))
+        for step in range(1, 11):
+            if step == 7:
+                # Replace the optimizer state after capture to expose stale pointers.
+                opt.load_state_dict(deepcopy(opt.state_dict()))
+            for p, q in pairs:
+                if step == 5 and p is model[0].weight:
+                    p.grad = q.grad = None
+                else:
+                    p.grad = torch.randn_like(p, dtype=torch.float32)
+                    q.grad = p.grad.clone()
+            for module, optimizer in ((reference, eager), (model, opt)):
+                for group in optimizer.param_groups:
+                    group["lr"] = 1e-3 / step
+                _reduce_and_clip(
+                    module,
+                    optimizer,
+                    [list(module.parameters())],
+                    {0: 1.0},
+                    max_grad_norm=step / 4,
+                )
+                if optimizer is eager:
+                    with patch("loom.optimizer.muon._compiled_direction", _direction):
+                        optimizer.step()
+                else:
+                    optimizer.step()
+            for p, q in pairs:
+                assert torch.equal(p.view(torch.int16), q.view(torch.int16))
+                actual, expected = opt.state[p], eager.state[q]
+                assert actual.keys() == expected.keys()
+                for key in actual:
+                    a, b = local(actual[key]), local(expected[key])
+                    assert a.dtype == b.dtype == torch.float32
+                    assert torch.equal(a.view(torch.int32), b.view(torch.int32)), key
+        # Eager fallback and recapturing every step would also match bitwise.
+        assert len(replays) > len(set(replays))
+
+
+@pytest.mark.gpu(count=2, dedicated=True)
+def test_muon_cuda_graphs_match_eager_zero1(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(
+        _graph_worker, args=((tmp_path / "nccl").as_uri(),), nprocs=2
+    )
 
 
 def _offload_worker(rank: int, store: str) -> None:

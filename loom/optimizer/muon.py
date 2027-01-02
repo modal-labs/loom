@@ -107,17 +107,28 @@ def _direction(x: Tensor, gate_up: bool) -> Tensor:
     )
 
 
-def _local_direction(x: Tensor, owner: Tensor, gate_up: bool) -> Tensor:
-    if not isinstance(owner, DTensor):
-        return _direction(x, gate_up)
-    # EP and sharding over whole experts leave the last two axes intact.
+# Only capture the matrix math. In particular, keep the all-to-alls and
+# optimizer state out of the graph, and preserve the BF16 rounding points.
+_compiled_direction = torch.compile(_direction, backend="cudagraphs", dynamic=False)
+
+
+def _compute(x: Tensor, gate_up: bool) -> Tensor:
+    if not x.numel():
+        return x
+    if x.is_cuda and not torch.cuda.is_current_stream_capturing():
+        return _compiled_direction(x, gate_up)
+    return _direction(x, gate_up)
+
+
+def _hybrid_direction(x: Tensor, owner: DTensor, gate_up: bool) -> Tensor:
+    # Hybrid FSDP can split a matrix across multiple mesh axes.
     # Gather only the BF16 Nesterov direction along axes that split a matrix.
     placements = tuple(
         Replicate() if isinstance(p, Shard) and p.dim >= owner.ndim - 2 else p
         for p in owner.placements
     )
     if placements == owner.placements:
-        return _direction(x, gate_up)
+        return _compute(x, gate_up)
     mesh = owner.device_mesh
     shape = owner.shape
     stride = owner.stride()
@@ -126,7 +137,7 @@ def _local_direction(x: Tensor, owner: Tensor, gate_up: bool) -> Tensor:
     )
     whole = partial.redistribute(placements=placements).to_local()
     update = DTensor.from_local(
-        _direction(whole, gate_up).contiguous(),
+        _compute(whole, gate_up).contiguous(),
         mesh,
         placements,
         shape=shape,
@@ -164,20 +175,68 @@ def muon_buckets(
     yield from buckets(other, shards)
 
 
-def _exchange(x: Tensor, group: dist.ProcessGroup) -> Tensor:
-    """Send matrix i to rank i, then return its update to the original owners."""
-    count, rows, cols = x.shape
+def _exchange(
+    x: Tensor,
+    group: dist.ProcessGroup,
+    *,
+    size: int,
+    axis: int,
+    gate_up: bool,
+    start: int,
+) -> tuple[Tensor, int]:
+    """Send each BF16 matrix to one replica and return the update slices.
+
+    x holds [matrices, local rows, local columns]. Rotate the first extra
+    owner across shapes so small groups share the work. Even a rank without
+    a complete matrix participates in both exchanges.
+    """
     world = group.size()
-    owns_matrix = group.rank() < count
-    send = [1] * count + [0] * (world - count)
-    recv = [int(owns_matrix)] * world
-    parts = x.new_empty((sum(recv), rows, cols))
-    dist.all_to_all_single(parts, x, recv, send, group)
-    if owns_matrix:
-        whole = parts.view(1, world * rows, cols)
-        parts = _orthogonalize(whole).contiguous().view_as(parts)
-    dist.all_to_all_single(x, parts, send, recv, group)
-    return x
+    lengths = [
+        Shard.local_shard_size_and_offset(size, world, i)[0] for i in range(world)
+    ]
+    # Gate/up rows alternate. Split before routing when every shard holds
+    # complete pairs. If a pair straddles ranks, split on the expert owner.
+    separate = gate_up and (axis == 2 or all(n % 2 == 0 for n in lengths))
+    if separate:
+        x = x.unflatten(1, (-1, 2)).transpose(1, 2).flatten(0, 1).contiguous()
+        if axis == 1:
+            lengths = [n // 2 for n in lengths]
+
+    count, rows, cols = x.shape
+    per_rank, extra = divmod(count, world)
+    counts = [per_rank + int((i - start) % world < extra) for i in range(world)]
+    owned = counts[group.rank()]
+    other = cols if axis == 1 else rows
+    # Omit split lists when every peer sends the same number of elements.
+    send = recv = None
+    if extra or size % world:
+        send = [n * rows * cols for n in counts]
+        recv = [owned * n * other for n in lengths]
+    parts = x.new_empty(owned * sum(lengths) * other)
+    dist.all_to_all_single(parts, x.view(-1), recv, send, group)
+    if owned:
+        if size % world == 0:
+            # Source rank becomes the outer part of the split matrix axis.
+            chunks = parts.view(world, owned, rows, cols).movedim(0, axis)
+            whole = chunks.flatten(axis, axis + 1)
+            update = _compute(whole, gate_up and not separate)
+            parts = update.view_as(chunks).movedim(axis, 0).reshape(-1)
+        else:
+            assert recv is not None
+            pieces = [
+                chunk.view(owned, n, other)
+                if axis == 1
+                else chunk.view(owned, other, n)
+                for chunk, n in zip(parts.split(recv), lengths, strict=True)
+            ]
+            whole = torch.cat(pieces, dim=axis)
+            update = _compute(whole, gate_up and not separate)
+            parts = torch.cat([v.flatten() for v in update.split(lengths, dim=axis)])
+
+    dist.all_to_all_single(x.view(-1), parts.contiguous(), send, recv, group)
+    if separate:
+        x = x.unflatten(0, (-1, 2)).transpose(1, 2).flatten(1, 2)
+    return x, start + count
 
 
 class MuonAdamW(Optimizer):
@@ -211,9 +270,64 @@ class MuonAdamW(Optimizer):
     def _buckets(
         self, group: dict, params: list[Tensor]
     ) -> Iterator[tuple[dist.ProcessGroup | None, list[Tensor]]]:
-        if group["muon"]:
-            return muon_buckets(params, self.shards)
-        return super()._buckets(group, params)
+        if not group["muon"]:
+            return super()._buckets(group, params)
+        # Group more layers when each replica only stages a fraction of
+        # the bucket. Keep the smaller limit for FSDP and host staging.
+        if (
+            self.shards
+            and not self.offload_optimizer_state
+            and all(p in self.shards and not isinstance(p, DTensor) for p in params)
+        ):
+            return buckets(params, self.shards, limit=1 << 30)
+        return muon_buckets(params, self.shards)
+
+    def _directions(
+        self, params: list[Tensor], xs: list[Tensor], gate_up: bool
+    ) -> list[Tensor]:
+        """Batch matching matrix shards across layers within this optimizer bucket."""
+        groups = {}
+        for i, p in enumerate(params):
+            shard = self.shards.get(p) if self.shards else None
+            if isinstance(p, DTensor):
+                # Hybrid FSDP may split the same matrix on two mesh axes.
+                if (
+                    shard
+                    or len(p.placements) != 1
+                    or not isinstance(p.placements[0], Shard)
+                ):
+                    owner = self.state_parameter(p)
+                    assert isinstance(owner, DTensor)
+                    xs[i].copy_(_hybrid_direction(xs[i], owner, gate_up))
+                    continue
+                dim, group = p.placements[0].dim, p.device_mesh.get_group()
+            elif shard is not None:
+                dim, group = shard.dim, shard.group
+            else:
+                dim, group = 0, None
+            if group is None or dim < p.ndim - 2:
+                # Unsharded matrices and shards of whole experts. Consume the
+                # graph output before the next replay can reuse its storage.
+                xs[i].copy_(_compute(xs[i], gate_up))
+                continue
+            groups.setdefault((p.shape, dim, group), []).append(i)
+
+        start = 0
+        for (shape, dim, group), indices in groups.items():
+            # Expert-major order distributes a layer's experts across owners.
+            layer_axis = len(shape) - 2
+            x = torch.stack([xs[i] for i in indices], dim=layer_axis)
+            y, start = _exchange(
+                x.flatten(0, layer_axis),
+                group,
+                size=shape[dim],
+                axis=dim - layer_axis + 1,
+                gate_up=gate_up,
+                start=start,
+            )
+            for i, update in zip(indices, y.view_as(x).unbind(layer_axis), strict=True):
+                xs[i] = update
+        return xs
 
     def _step_group(
         self,
@@ -233,27 +347,17 @@ class MuonAdamW(Optimizer):
         torch._foreach_add_(steps, 1)
         gate_up = group["muon"] == "gate_up"
         lr, weight_decay = group["lr"], group["weight_decay"]
-        shards = self.shards
         torch._foreach_lerp_(momenta, grads, 1 - 0.95)
+        xs = [g.lerp(m, 0.95).bfloat16() for g, m in zip(grads, momenta, strict=True)]
+        updates = self._directions(params, xs, gate_up)
         first = params[0]
-        if isinstance(first, DTensor) and _even_rows(first, shards):
-            directions = torch.stack(
-                [
-                    grad.lerp(buf, 0.95).bfloat16()
-                    for grad, buf in zip(grads, momenta, strict=True)
-                ]
-            )
-            updates = _exchange(directions, first.device_mesh.get_group())
+        if _even_rows(first, self.shards):
             scale = 0.2 * math.sqrt(max(first.shape))
             torch._foreach_mul_(weights, 1 - lr * weight_decay)
-            torch._foreach_add_(weights, updates.unbind(), alpha=-lr * scale)
+            torch._foreach_add_(weights, updates, alpha=-lr * scale)
             return
 
-        for p, weight, grad, buf in zip(params, weights, grads, momenta, strict=True):
-            shard = shards.get(p) if shards else None
-            owner = shard.parameter(p) if shard else p
-            x = grad.lerp(buf, 0.95).bfloat16()
-            update = _local_direction(x, owner, gate_up)
+        for p, weight, update in zip(params, weights, updates, strict=True):
             rows, cols = p.shape[-2:]
             if gate_up:
                 rows //= 2
