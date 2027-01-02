@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from loom.expert_balance import BalanceableRouter, record_experts
 from loom.kernels.autograd import Function, FunctionCtx
+from loom.kernels.moe.routing.router import topk_ids
 from loom.layers.moe_config import MoEActivation
 
 from ..moe import ExpertBank
@@ -81,7 +82,7 @@ class _Gate(nn.Module, BalanceableRouter):
             else:
                 scores = F.linear(x.float(), self.weight.float()).sigmoid()
         corrected = scores.detach() + self.bias
-        ids = corrected.topk(self.top_k, sorted=False).indices
+        ids = topk_ids(corrected, self.top_k)
         if self.training:
             record_experts(self, corrected, ids)
         selected = scores.gather(-1, ids)
