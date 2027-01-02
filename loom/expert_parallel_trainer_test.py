@@ -8,12 +8,12 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
-from loom._sft import train_step
-from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers, train_step
 from loom.engine import Microbatch, PackedDocuments
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
 from loom.models.gpt_oss.model import GptOss
+from loom.optimizer import AdamW
 from loom.parallelism import Parallelism, expert_shards
 from loom.training_state import TrainingState
 
@@ -65,9 +65,7 @@ def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
         mesh.configure_experts(model, tokens_per_rank=16)
     return TrainingState(
         model,
-        torch.optim.AdamW(
-            (p for p in model.parameters() if p.requires_grad), lr=0.003, eps=1e-4
-        ),
+        AdamW((p for p in model.parameters() if p.requires_grad), lr=0.003, eps=1e-4),
     )
 
 

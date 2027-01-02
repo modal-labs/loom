@@ -7,12 +7,12 @@ import pytest
 import torch
 
 from loom import IGNORE_INDEX
-from loom._sft import train_step
-from loom._testing import build_test_gpt_oss
+from loom._testing import build_test_gpt_oss, train_step
 from loom.engine import Microbatch, _deterministic_training
 from loom.layers import Linear, LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
+from loom.optimizer import AdamW
 
 
 def test_fp32_head_keeps_precision_with_adapters_and_hooks() -> None:
@@ -94,7 +94,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
     batch = Microbatch(ids, loss_mask=ids % 3 != 0, adapter_slots=torch.tensor([0, 1]))
     expected = train_step(
         reference,
-        torch.optim.SGD(reference.parameters(), lr=0.1),
+        AdamW(reference.parameters(), lr=0.1),
         [batch],
         head_chunk_size=0,
     )
@@ -109,7 +109,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
     with model.lm_head.register_forward_hook(observe):
         actual = train_step(
             model,
-            torch.optim.SGD(model.parameters(), lr=0.1),
+            AdamW(model.parameters(), lr=0.1),
             [batch],
             head_chunk_size=4,
         )
@@ -219,7 +219,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 ids,
                 5,
                 target_ids=ids.masked_fill(~mask, IGNORE_INDEX),
-                head_loss=_HeadLoss(lambda scores, _: -scores.sum(), scale=scale),
+                head_loss=_HeadLoss(lambda scores, _: -scores.sum() * scale),
                 vocab_size=vocab_size,
                 softcap=softcap,
                 logit_scale=logit_scale,
@@ -463,7 +463,7 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
         ids,
         5,
         target_ids=ids.masked_fill(~mask, IGNORE_INDEX),
-        head_loss=_HeadLoss(lambda scores, _: -scores.sum(), scale=0.125),
+        head_loss=_HeadLoss(lambda scores, _: -scores.sum() * 0.125),
         vocab_size=251,
     )
     expected_loss = -expected[..., 0][mask].sum() * 0.125

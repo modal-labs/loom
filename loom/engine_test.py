@@ -10,8 +10,8 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from loom import IGNORE_INDEX, LoRAConfig, LossChunk
-from loom._sft import sft_step, train_step
-from loom._testing import build_test_gpt_oss
+from loom._sft import sft_step
+from loom._testing import build_test_gpt_oss, train_step
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -256,7 +256,7 @@ def test_microbatch_execution_requires_a_loom_model() -> None:
     with pytest.raises(TypeError, match="Model"):
         Trainer._from_prepared(model, None).forward(batch)
     with pytest.raises(TypeError, match="Model"):
-        train_step(model, torch.optim.SGD(model.parameters()), [batch])
+        train_step(model, AdamW(model.parameters()), [batch])
 
 
 @pytest.mark.parametrize("chunk", [0, 3])
@@ -264,7 +264,7 @@ def test_masked_accumulation_matches_one_update(chunk: int) -> None:
     torch.manual_seed(1)
     model = TokenClassifier()
     reference = deepcopy(model)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.01)
+    optimizer = AdamW(model.parameters(), lr=0.01)
     reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
     batches = batches_for_rank(0)
     torch_state = torch.get_rng_state()
@@ -290,7 +290,7 @@ def test_masked_accumulation_matches_one_update(chunk: int) -> None:
 
 def test_zero_targets_rejected_before_optimizer_step() -> None:
     model = TokenClassifier()
-    optimizer = torch.optim.AdamW(model.parameters())
+    optimizer = AdamW(model.parameters())
     with pytest.raises(ValueError, match="at least one selected"):
         train_step(model, optimizer, batches_for_rank(1))
     assert not optimizer.state

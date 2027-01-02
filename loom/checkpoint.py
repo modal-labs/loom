@@ -38,7 +38,7 @@ from .adapters import AdapterSlot, agree_on_adapter
 from .layers import LoRALinear
 from .layers.expert_lora import ExpertLoRA
 from .layers.lora_config import LoRAConfig
-from .optimizer import AdamW, optimizer_state
+from .optimizer import Optimizer, optimizer_state
 from .optimizer.adam import validate_checkpoint_optimizer
 from .parallelism import ExpertParallel, expert_shards
 
@@ -308,27 +308,25 @@ def _logical_view(key: str, param: Tensor, rank: int, rows: int) -> Tensor:
 
 
 def _adam_states(
-    optimizer: torch.optim.Optimizer, params: Mapping[str, Tensor], *, empty: bool
+    optimizer: Optimizer, params: Mapping[str, Tensor], *, empty: bool
 ) -> dict[str, dict[str, Tensor]]:
     """Each leaf's AdamW state. A leaf that never stepped has zero moments at step 0."""
-    validate_checkpoint_optimizer(optimizer)
     groups = {p: group for group in optimizer.param_groups for p in group["params"]}
-    if isinstance(optimizer, AdamW) and not empty:
+    if not empty:
         # Snapshot copies of host moments read them directly on the CPU.
         optimizer.synchronize_offload()
     states = {}
     for key, param in params.items():
         if param not in groups:
             raise ValueError(f"The optimizer does not train {key}")
-        master = isinstance(optimizer, AdamW) and optimizer.needs_master(param)
+        master = optimizer.needs_master(param)
         if empty:
             state = optimizer_state(
                 param,
                 groups[param],
                 master=master,
                 staging=param.device,
-                offload_optimizer_state=isinstance(optimizer, AdamW)
-                and param in optimizer.offloaded,
+                offload_optimizer_state=param in optimizer.offloaded,
             )
         elif not (state := optimizer.state.get(param)):
             # Saving a fresh slot must not allocate a whole optimizer on the GPU.
@@ -442,15 +440,15 @@ def save_adapter(
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
     adapter_slot: int = 0,
-    optimizer: torch.optim.Optimizer | None = None,
+    optimizer: Optimizer | None = None,
 ) -> None:
     """Save one unmerged adapter slot, using the native format for expert factors.
 
     Use a new/empty directory or an existing matching snapshot. The caller supplies
     the base identity for custom models. Pretrained presets provide their own.
     With dynamic EP all ranks participate and rank zero writes the snapshot.
-    Pass the optimizer to also save the slot's AdamW state. Pending gradients
-    are not saved.
+    Pass a `loom.optimizer.AdamW` to save the slot's optimizer state. Pending
+    gradients are not saved.
     """
     write = _stage_snapshot(
         model,
@@ -471,7 +469,7 @@ def _stage_snapshot(
     model: nn.Module,
     directory: str | Path,
     slot: int,
-    optimizer: torch.optim.Optimizer | None,
+    optimizer: Optimizer | None,
     *,
     collective: bool,
     stream: torch.cuda.Stream | None = None,
@@ -497,7 +495,7 @@ def _stage_snapshot(
 def _capture_adapter(
     model: nn.Module,
     slot: int,
-    optimizer: torch.optim.Optimizer | None,
+    optimizer: Optimizer | None,
     *,
     collective: bool,
     stream: torch.cuda.Stream | None = None,
@@ -519,9 +517,10 @@ def _capture_adapter(
     try:
         config, params, _ = _adapter(model, base_model_name_or_path, revision, slot)
         experts = _expert_leaves(model)
-        states = (
-            {} if optimizer is None else _adam_states(optimizer, params, empty=False)
-        )
+        states = {}
+        if optimizer is not None:
+            validate_checkpoint_optimizer(optimizer)
+            states = _adam_states(optimizer, params, empty=False)
         layout = []
         for key, param in params.items():
             entries = {key: param}
@@ -621,13 +620,13 @@ def load_adapter(
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
     adapter_slot: int = 0,
-    optimizer: torch.optim.Optimizer | None = None,
+    optimizer: Optimizer | None = None,
     optimizer_state: bool = False,
 ) -> None:
     """Restore one adapter slot in place after validating the snapshot and base identity.
 
-    The slot's AdamW state starts fresh unless optimizer_state restores the
-    state saved beside the weights.
+    Passing a `loom.optimizer.AdamW` resets the slot's optimizer state unless
+    `optimizer_state=True` restores the state saved beside the weights.
     """
     _stage_adapter(
         model,
@@ -648,12 +647,14 @@ def _stage_adapter(
     base_model_name_or_path: str | None = None,
     revision: str | None = None,
     adapter_slot: int = 0,
-    optimizer: torch.optim.Optimizer | None = None,
+    optimizer: Optimizer | None = None,
     optimizer_state: bool = False,
 ) -> Callable[[], None]:
     """Read and validate a snapshot before replacing any live state."""
     from safetensors.torch import load_file
 
+    if optimizer is not None:
+        validate_checkpoint_optimizer(optimizer)
     if isinstance(source, LoRASnapshot):
         actual, state, saved = source.config, source.weights, source.optimizer_state
         files = None

@@ -13,8 +13,8 @@ import torch.multiprocessing as mp
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from loom._sft import StepResult, train_step
-from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
+from loom._sft import StepResult
+from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers, train_step
 from loom.engine import (
     Microbatch,
     PackedDocuments,
@@ -33,6 +33,7 @@ from loom.layers.adapter_routing import (
 from loom.layers.context import CausalHistory, SegmentedShard
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss.model import GptOss
+from loom.optimizer import AdamW
 from loom.parallelism import Parallelism
 from loom.token_file import RaggedRows, file_microbatches
 from loom.train import Trainer, step_utilization
@@ -149,7 +150,7 @@ def _compare_updates(rank: int, directory: Path) -> None:
             return build_test_gpt_oss(lora_adapters=[*_ADAPTERS, LoRAConfig(rank=4)])
 
         def training_state(model: nn.Module) -> TrainingState:
-            optimizer = torch.optim.AdamW(
+            optimizer = AdamW(
                 (p for p in model.parameters() if p.requires_grad), lr=0.003, eps=1e-5
             )
             return TrainingState(model, optimizer)
@@ -167,6 +168,13 @@ def _compare_updates(rank: int, directory: Path) -> None:
         runner = as_replicas(deepcopy(serial))
         state = training_state(runner)
         reference = training_state(serial)
+        with pytest.raises(ValueError, match="requires a training group"):
+            train_step(
+                serial,
+                reference.optimizer,
+                _logical_batches(dp_rank, 0),
+                context_group=cp_group,
+            )
 
         # Two distinct packed batches under DP2 × CP2. The final CP4 case
         # exercises the default head when three ranks own zero valid targets.
@@ -453,8 +461,8 @@ def _cuda_update_parity(rank: int, init: str) -> None:
             for n, p in serial.named_parameters()
             if p.requires_grad
         }
-        ref_opt = torch.optim.AdamW(serial.parameters(), lr=1e-3, eps=3e-5)
-        cp_opt = torch.optim.AdamW(model.parameters(), lr=1e-3, eps=3e-5)
+        ref_opt = AdamW(serial.parameters(), lr=1e-3, eps=3e-5)
+        cp_opt = AdamW(model.parameters(), lr=1e-3, eps=3e-5)
         # Both documents require independent padding for mirrored CP shards.
         lengths = (129, 191)
         ids = torch.arange(sum(lengths), dtype=torch.long, device=device)[None]

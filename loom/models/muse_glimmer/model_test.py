@@ -108,7 +108,7 @@ def test_chunked_sft(models: Models) -> None:
     loss = model(
         ids,
         head_chunk_size=7,
-        head_loss=_HeadLoss(lambda lp, _: -lp.sum(), scale=1 / scores.numel()),
+        head_loss=_HeadLoss(lambda lp, _: -lp.sum() / scores.numel()),
     )
     torch.testing.assert_close(loss, -scores.mean())
     loss.backward()

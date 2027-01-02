@@ -15,6 +15,7 @@ from .layers.expert_lora import ExpertLoRA
 from .layers.linear import LoRALinear, _LinearFactors
 from .layers.lora_config import LoRAConfig
 from .models.base import Model
+from .optimizer import Optimizer
 
 
 def agree_on_adapter(
@@ -136,7 +137,7 @@ def scaled_factors(model: nn.Module) -> dict[torch.Tensor, float]:
 
 
 def parameters_by_slot(
-    model: nn.Module, optimizer: torch.optim.Optimizer
+    model: nn.Module, optimizer: Optimizer
 ) -> list[list[nn.Parameter]]:
     """Partition optimizer leaves once, after EP and FSDP have replaced parameters."""
     params = [p for group in optimizer.param_groups for p in group["params"]]
@@ -189,9 +190,7 @@ class AdapterSlot:
         _validate((config,), self.factors)
 
     @torch.no_grad()
-    def reset(
-        self, config: LoRAConfig | None, optimizer: torch.optim.Optimizer | None
-    ) -> None:
+    def reset(self, config: LoRAConfig | None, optimizer: Optimizer | None) -> None:
         """Forget this index's weights and training history, preserving all leaf identities."""
         for target, name, factors in self.factors:
             for param in _parameters(factors):
@@ -206,7 +205,7 @@ class AdapterSlot:
 
     @torch.no_grad()
     def initialize(
-        self, config: LoRAConfig, optimizer: torch.optim.Optimizer, *, seed: int
+        self, config: LoRAConfig, optimizer: Optimizer, *, seed: int
     ) -> None:
         self.validate(config)
         if self.config is not None:

@@ -8,7 +8,7 @@ import torch
 from loom._testing import build_test_gpt_oss, hf_state_dict
 from loom.checkpoint import load_adapter, save_adapter
 from loom.layers.lora_config import LoRAConfig
-from loom.optimizer.adam import AdamW
+from loom.optimizer import AdamW
 
 safetensors = pytest.importorskip("safetensors.torch")
 
@@ -308,9 +308,10 @@ def test_saved_optimizer_state_resumes_fp32_masters(
         load_adapter(model, tmp_path, optimizer=optimizer, optimizer_state=True, **BASE)
     with pytest.raises(ValueError, match="requires the optimizer"):
         load_adapter(model, tmp_path, optimizer_state=True, **BASE)
-    for cls in (torch.optim.Adam, torch.optim.SGD):
-        with pytest.raises(TypeError, match="AdamW"):
-            save_adapter(model, tmp_path, optimizer=cls(params), **BASE)
+    for cls in (torch.optim.AdamW, torch.optim.Adam, torch.optim.SGD):
+        for operation in (save_adapter, load_adapter):
+            with pytest.raises(TypeError, match="requires loom.optimizer.AdamW"):
+                operation(model, tmp_path, optimizer=cls(params), **BASE)  # ty: ignore[invalid-argument-type]
     assert all(torch.equal(p, b) for p, b in zip(params, before, strict=True))
     assert all(int(optimizer.state[p]["step"]) == 1 for p in params)
 

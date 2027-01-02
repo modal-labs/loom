@@ -26,8 +26,8 @@ from torch.nn.parallel import DistributedDataParallel
 import loom.engine
 import loom.train
 from loom import LoRAConfig, LossChunk, LossReduction, Parallelism
-from loom._sft import sft_step, train_step
-from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
+from loom._sft import sft_step
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers, train_step
 from loom.engine import Microbatch, PackedDocuments
 from loom.kernels.attention._testing import reference_attention
 from loom.parallelism import expert_shards
@@ -89,6 +89,7 @@ def _compare(rank: int, mesh: Parallelism) -> None:
             actual = trainer.optim_step(
                 slot=slot, max_grad_norm=0.05, lr=lr, eps=1e-4, **adamw
             )
+            assert actual.target_tokens == count(rows)
             assert actual.grad_norm == pytest.approx(expected, rel=3e-5)
 
         # Give A existing moments before B steps in the middle of A's accumulation.
@@ -155,6 +156,12 @@ def _compare(rank: int, mesh: Parallelism) -> None:
             slots = torch.tensor([slot])
             trainer.forward_backward(Microbatch(more[replica], adapter_slots=slots))
             step(slot, more, 0.002)
+
+        if mesh.ep == mesh.fsdp == 1:
+            invalid = Microbatch(torch.tensor([[0, -1 if rank == 0 else 1]]))
+            with pytest.raises(ValueError):
+                sft_step(trainer, [invalid])
+            assert all(p.grad is None for p in model.parameters())
 
         # Replicas may bring different numbers of microbatches to one step.
         rows = [[a[i], more[i]][: 2 - i] for i in range(mesh.dp)]

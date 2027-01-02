@@ -131,6 +131,7 @@ def test_padding_call_preserves_rounding_seed() -> None:
 def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
     import json
 
+    from loom.optimizer import AdamW
     from loom.tracing import capture_trace
 
     model = build_test_gpt_oss(
@@ -149,7 +150,7 @@ def test_phase_trace_reports_repacked_documents(tmp_path: Path) -> None:
     def trace(inputs: list[Microbatch], lengths: list[tuple[int, ...]]) -> list[dict]:
         capture_trace(
             model,
-            torch.optim.SGD(model.parameters(), lr=0.0),
+            AdamW(model.parameters(), lr=0.0),
             inputs,
             path=path,
             activities="cpu",

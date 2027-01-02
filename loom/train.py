@@ -5,8 +5,8 @@ from __future__ import annotations
 import atexit
 import math
 import os
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -307,6 +307,7 @@ class Trainer:
         self.loss_reduction = LossReduction(loss_reduction)
         self.model = model
         self.config = config
+        self._phase: Callable[[str], AbstractContextManager] = nullcontext
         self._lr = lr
         self._broadcast_buffers = broadcast_buffers
         self._active = False
@@ -411,16 +412,27 @@ class Trainer:
         optimizer: Optimizer | None,
         *,
         context_group: dist.ProcessGroup | None = None,
+        head_chunk_size: int | None = 0,
+        loss_reduction: LossReduction = LossReduction.RANK_MEAN,
     ) -> Self:
-        """Attach to a host runtime which owns setup, scheduling and loss scaling."""
+        """Attach to a model whose caller owns optimizer and parallelism setup."""
+        if optimizer is not None and not isinstance(optimizer, Optimizer):
+            raise TypeError("Trainer requires a Loom optimizer")
+        if isinstance(model, nn.parallel.DistributedDataParallel):
+            raise TypeError("Pass the model, not a DistributedDataParallel wrapper")
         trainer = cls(
             model,
-            TrainingConfig(head_chunk_size=0, microbatch_tokens=None),
-            loss_reduction=LossReduction.RANK_MEAN,
+            TrainingConfig(head_chunk_size=head_chunk_size, microbatch_tokens=None),
+            loss_reduction=loss_reduction,
         )
         trainer.context_group = context_group
         trainer._bind(optimizer)
         return trainer
+
+    @property
+    def training_group(self) -> dist.ProcessGroup | None:
+        """Ranks participating in each optimizer step, or None for local training."""
+        return self._group
 
     def _bind(self, optimizer: Optimizer | None) -> None:
         from .adapters import parameters_by_slot
@@ -564,14 +576,18 @@ class Trainer:
     ) -> MicrobatchResult:
         with self._execution(microbatch, backward=backward) as batch:
             balance = self._expert_balance if backward else None
-            with balance.collect_batch(batch) if balance else nullcontext():
+            with (
+                self._phase("forward"),
+                balance.collect_batch(batch) if balance else nullcontext(),
+            ):
                 loss, scores, metrics = microbatch_loss(
                     self.model, batch, self.head_chunk_size, fn
                 )
             if backward:
-                loss.backward()
-                if balance is not None:
-                    balance.accumulate()
+                with self._phase("backward"):
+                    loss.backward()
+                    if balance is not None:
+                        balance.accumulate()
         return restore_result(
             microbatch, self.context_group, batch["row_indices"], loss, scores, metrics
         )
@@ -605,7 +621,7 @@ class Trainer:
         self._counts[slot] = 0
         self._native_slots.discard(slot)
 
-    def _step_scales(self, selected: tuple[int, ...]) -> dict[int, float]:
+    def _step_scales(self, selected: tuple[int, ...]) -> tuple[dict[int, float], int]:
         """Agree on the slot set and visit it in the same order on every rank."""
         world = 1
         if self._group is not None or self.loss_reduction is LossReduction.SUM:
@@ -639,13 +655,14 @@ class Trainer:
                     i: float(world)
                     for i in sorted(selected)
                     if (targets[i] if native[i] else gradients[i])
-                }
+                }, sum(targets[i] for i in selected)
         else:
             targets = self._counts.tolist()
         active = [i for i in sorted(selected) if targets[i]]
+        count = sum(targets[i] for i in active)
         if self.loss_reduction is LossReduction.RANK_MEAN:
-            return dict.fromkeys(active, 1.0)
-        return {i: world / targets[i] for i in active}
+            return dict.fromkeys(active, 1.0), count
+        return {i: world / targets[i] for i in active}, count
 
     @_deterministic_training()
     def optim_step(
@@ -658,22 +675,20 @@ class Trainer:
         weight_decay: float | None = None,
         max_grad_norm: float = 0.0,
     ) -> StepMetrics:
-        """Normalize and clip each selected slot independently, then clear only those gradients.
+        """Apply accumulated gradients and return `StepMetrics`.
 
         All ranks, including idle replicas, must request the same update.
-        For ZeRO-1 stochastic rounding, each active rank keeps the seed from
-        its last `forward_backward` call. Idle ranks use the seed from the
-        lowest-numbered rank with local gradients.
 
-        Supplied AdamW settings apply to this update only. Omitting slot selects
-        all adapters. The reported norm combines finite updates before clipping.
-        updated_slots excludes slots with no valid targets across all ranks.
-        Nonfinite slots are skipped and listed in the result. If every computed
-        norm is nonfinite, raise FloatingPointError without taking an Adam step.
-        With expert balancing enabled, expert_counts reports the global
-        assignment counts by router and expert before dispatch.
-        Rejected arguments leave gradients pending. Otherwise selected gradients
-        are cleared even on failure.
+        - Omit `slot` to update all adapters, or pass one slot or a sequence.
+        - Loom normalizes each slot independently. Set `max_grad_norm` above
+          zero to clip each slot separately.
+        - AdamW overrides apply only to this step.
+
+        Loom skips slots with nonfinite gradient norms. If every computed
+        norm is nonfinite, it raises `FloatingPointError` before updating.
+
+        Invalid arguments leave gradients pending. Otherwise, Loom clears
+        only the selected slots' gradients, even if the update fails.
         """
         from .adapters import scaled_factors
 
@@ -698,7 +713,7 @@ class Trainer:
             selected = self._select(slot)
         finally:
             # A rejected request votes for no slots in the same collective.
-            active = self._step_scales(selected)
+            active, target_tokens = self._step_scales(selected)
         if self._writer is not None:
             self._writer.fence(selected)
 
@@ -721,6 +736,7 @@ class Trainer:
                 self.model, optimizer, self._params, active, max_grad_norm=max_grad_norm
             )
             metrics = StepMetrics.from_slot_norms(norms)
+            metrics.target_tokens = target_tokens
             for i in metrics.skipped_slots:
                 del active[i]
 
@@ -914,9 +930,7 @@ def _reserve_peer_workspace(
         reserve(1 << (count - 1).bit_length())
 
 
-def _step_by_scale(
-    optimizer: torch.optim.Optimizer, scaled: dict[Tensor, float]
-) -> None:
+def _step_by_scale(optimizer: Optimizer, scaled: dict[Tensor, float]) -> None:
     """Move each scaled B factor at alpha / rank times the learning rate."""
     groups = optimizer.param_groups
     grads = {p: p.grad for g in groups for p in g["params"] if p.grad is not None}
@@ -985,9 +999,22 @@ def training_optimizer(
 
 
 @contextmanager
-def temporary_update(
-    model: nn.Module, optimizer: torch.optim.Optimizer
-) -> Generator[torch.optim.Optimizer]:
+def temporary_trainer(trainer: Trainer) -> Generator[Trainer]:
+    """Run a scratch step on the prepared model without updating moments or router biases."""
+    if trainer._writer is not None:
+        trainer._writer.fence(range(len(trainer._params)))
+    with temporary_update(trainer.model, trainer.optimizer) as scratch:
+        yield Trainer._from_prepared(
+            trainer.model,
+            scratch,
+            loss_reduction=trainer.loss_reduction,
+            head_chunk_size=trainer.head_chunk_size,
+            context_group=trainer.context_group,
+        )
+
+
+@contextmanager
+def temporary_update(model: nn.Module, optimizer: Optimizer) -> Generator[Optimizer]:
     """Run one warmup or trace step without changing weights, optimizer state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()
@@ -1000,8 +1027,7 @@ def temporary_update(
     from .optimizer.sharding import refresh_weights
 
     scratch = fresh_optimizer(optimizer)
-    if isinstance(scratch, Optimizer):
-        scratch.discard_after_step = True
+    scratch.discard_after_step = True
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))
     device = params[0].device

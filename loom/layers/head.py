@@ -128,7 +128,6 @@ class _ChunkedLoss(torch.autograd.Function):
         states: Tensor,
         chunk_size: int,
         objective: Callable[[Tensor, int], Tensor],
-        scale: float,
         *params: Tensor,
     ) -> Tensor:
         from ..tracing import operator_range
@@ -142,11 +141,10 @@ class _ChunkedLoss(torch.autograd.Function):
             with torch.enable_grad(), operator_range("head.forward"):
                 x = rows.detach().requires_grad_()
                 loss = objective(x, i * chunk_size)
-                scaled_loss = loss * scale
             with operator_range("head.backward"):
                 total.add_(loss.detach())
                 drows, *chunk_grads = torch.autograd.grad(
-                    scaled_loss, (x, *params), allow_unused=True
+                    loss, (x, *params), allow_unused=True
                 )
                 if drows is None:
                     raise ValueError("Chunk loss must depend on the projected logits")
@@ -159,7 +157,7 @@ class _ChunkedLoss(torch.autograd.Function):
                             accumulated.add_(grad)
         # Keep the actual parameter accumulation in the outer graph.
         ctx.save_for_backward(dx, *grads)
-        return total * scale
+        return total
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -167,7 +165,6 @@ class _ChunkedLoss(torch.autograd.Function):
         dx, *grads = ctx.saved_tensors
         return (
             dx * upstream,
-            None,
             None,
             None,
             *(g * upstream if g is not None else None for g in grads),
@@ -196,13 +193,11 @@ class _HeadLoss:
 
     The callback receives selected log probabilities and a row offset.
     Set `needs_logits` for objectives that consume the full vocabulary
-    instead. Standalone training scales gradients by the global target
-    count before the head backward rounds them to model precision.
+    instead.
     """
 
     fn: Callable[[Tensor, int], Tensor]
     needs_logits: bool = False
-    scale: float = 1.0
 
 
 def chunked_target_logprobs(
@@ -284,13 +279,11 @@ def chunked_target_logprobs(
 
         if torch.is_grad_enabled():
             params = tuple(p for p in lm_head.parameters() if p.requires_grad)
-            return _ChunkedLoss.apply(
-                states, head_chunk_size, objective, head_loss.scale, *params
-            )
+            return _ChunkedLoss.apply(states, head_chunk_size, objective, *params)
         total = states.new_zeros((), dtype=torch.float32)
         for i, rows in enumerate(states.split(head_chunk_size)):
             total.add_(objective(rows, i * head_chunk_size))
-        return total * head_loss.scale
+        return total
 
     # Only direct differentiable scoring needs to replay the projection.
     logprobs = []

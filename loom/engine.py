@@ -116,12 +116,23 @@ def _synchronize_local_gradients(
 
 @dataclass
 class StepMetrics:
+    """Results of one `Trainer.optim_step()` across all ranks.
+
+    - `grad_norm` combines the updated slots' gradient norms before clipping.
+    - `target_tokens` counts valid targets across all selected slots.
+    - `updated_slots` lists the slots that received an update.
+    - `skipped_slots` lists slots with nonfinite gradients. Slots with no
+      valid targets appear in neither list during supervised training.
+    - `expert_counts` reports top-k assignments before dispatch, one row
+      per balanced router and one column per expert. Otherwise it is `None`.
+    """
+
     grad_norm: float
     extra_metrics: dict[str, float] = field(default_factory=dict)
     skipped_slots: tuple[int, ...] = ()
     updated_slots: tuple[int, ...] = ()
-    # Global top-k assignments before EP dispatch, in balanced router order.
     expert_counts: Tensor | None = None
+    target_tokens: int = 0
 
     @classmethod
     def from_slot_norms(cls, norms: dict[int, Tensor]) -> StepMetrics:
@@ -208,7 +219,7 @@ def _gradient_norm(grads: list[Tensor], device: torch.device) -> Tensor:
 
 def _reduce_and_clip(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: Optimizer,
     slots: list[list[nn.Parameter]],
     scales: dict[int, float],
     *,
@@ -219,12 +230,8 @@ def _reduce_and_clip(
     fsdp = isinstance(model, FSDPModule)
     sharded = expert_shards(model) if ep else set()
     replicas = _training_group(model)
-    full = (
-        optimizer
-        if isinstance(optimizer, Optimizer) and optimizer.shards is not None
-        else None
-    )
-    shards = (full.shards if full is not None else None) or {}
+    full = optimizer.shards is not None
+    shards = optimizer.shards or {}
     if replicas is not None:
         # A preconfigured 2D FSDP mesh already synchronized its replicas in
         # backward. A 1D submesh leaves that reduction to the optimizer step.
@@ -270,16 +277,16 @@ def _reduce_and_clip(
             grads.append(grad)
             if count:
                 owned.append(grad)
-        if full is not None:
+        if full:
             # Full fine-tuning has one slot. Apply normalization and clipping
             # to the FP32 gradient as Adam stages each bucket, so we avoid
             # rounding twice more or allocating another model-sized buffer.
-            full.gradient_multiplier = scale if scale != 1.0 else None
+            optimizer.gradient_multiplier = scale if scale != 1.0 else None
         elif grads and scale != 1.0:
             torch._foreach_mul_(grads, scale)
         if owned:
             norms[i] = _gradient_norm(owned, slots[i][0].device)
-            if full is not None and scale != 1.0:
+            if full and scale != 1.0:
                 norms[i].mul_(scale)
         elif group is not None and slots[i]:
             norms[i] = torch.zeros((), device=slots[i][0].device)
@@ -292,8 +299,8 @@ def _reduce_and_clip(
         norms = dict(zip(norms, squares.sqrt_().unbind(), strict=True))
     for i, grads in to_clip.items():
         factor = (max_grad_norm / (norms[i] + 1e-6)).clamp(max=1.0)
-        if full is not None:
-            full.gradient_multiplier = factor * scales[i]
+        if full:
+            optimizer.gradient_multiplier = factor * scales[i]
         else:
             torch._foreach_mul_(grads, factor)
     return norms
@@ -396,8 +403,10 @@ class Microbatch:
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
 
-    Set sr_seed to replay backward stochastic rounding for LoRA or full
-    fine-tuning. Omit it to use a fresh random seed on each backward.
+    Set `sr_seed` to replay stochastic rounding, or omit it for a fresh
+    seed on each backward. For ZeRO-1, each active rank uses the seed from
+    its last `forward_backward()` call. Idle ranks use the seed from the
+    lowest-numbered rank with local gradients.
     """
 
     input_ids: Tensor
@@ -718,26 +727,6 @@ def context_token_counts(
     return sum(physical) // cp, real, docs
 
 
-def _order_step_documents(
-    model: nn.Module,
-    microbatches: Sequence[Microbatch],
-    context_group: dist.ProcessGroup | None,
-) -> tuple[Sequence[Microbatch], list[tuple[int, ...]] | None]:
-    # Replicas of a multi-adapter model may see only the implicit default
-    # slot on one rank. All such replicas must agree on the backward count.
-    if getattr(model, "num_adapters", 0) > 1:
-        from .batch_order import order_adapter_microbatches
-
-        cp = dist.get_world_size(context_group) if context_group is not None else 1
-        alignment = 2 * cp if cp > 1 else 1
-        return order_adapter_microbatches(
-            microbatches,
-            group=_training_group(model),
-            cp_alignment=alignment,
-        )
-    return microbatches, None
-
-
 def _invalid_adapter_slots(
     batches: Sequence[Microbatch], adapters: Sequence[object]
 ) -> bool:
@@ -770,10 +759,9 @@ def _validate_inputs(
     batches: Sequence[Microbatch],
     group: dist.ProcessGroup | None,
     *,
-    prepared: Sequence[dict] = (),
     length: int = 0,
     cap: int | None = None,
-) -> list[int]:
+) -> None:
     """Reject invalid inputs across the group before model collectives or GPU indexing."""
     adapters = getattr(model, "lora_adapters", ())
     invalid = (
@@ -782,14 +770,9 @@ def _validate_inputs(
         else any(b.adapter_slots is not None for b in batches)
     )
     vocab = getattr(model, "vocab_size", None)
-    # Piggyback on the standalone step's target-count reduction.
-    slots = max(1, len(adapters)) if prepared else 0
     status = batches[0].input_ids.new_tensor(
-        [invalid, cap is not None and length > cap, 0, 0, *([0] * slots)]
+        [invalid, cap is not None and length > cap, 0, 0]
     )
-    if not invalid:
-        for local in prepared:
-            status[4:].add_(_count_targets(local, slots))
     for batch in batches:
         ids = batch.input_ids
         if vocab is not None:
@@ -802,7 +785,7 @@ def _validate_inputs(
             status[3] += batch._images.invalid_for(model, ids)
     if group is not None:
         dist.all_reduce(status, group=group)
-    invalid, over, bad_ids, bad_images, *counts = status.tolist()
+    invalid, over, bad_ids, bad_images = status.tolist()
     if invalid:
         raise ValueError(
             "A microbatch references an invalid or unloaded LoRA adapter slot"
@@ -815,7 +798,6 @@ def _validate_inputs(
         raise ValueError("Token ID outside model vocabulary")
     if bad_images:
         raise ValueError("Image features do not match model or image placeholders")
-    return counts
 
 
 def _document_routing(

@@ -258,7 +258,7 @@ def test_masked_update_preserves_momentum(reduction: LossReduction) -> None:
 
 
 @reference_attention()
-def test_standalone_skips_only_the_masked_slot() -> None:
+def test_standalone_skips_masked_and_nonfinite_slots() -> None:
     model = build_test_gpt_oss(lora_adapters=[LoRAConfig(4), LoRAConfig(2)])
     ids = torch.arange(12).view(2, 6)
     slots = torch.tensor([0, 1])
@@ -267,4 +267,10 @@ def test_standalone_skips_only_the_masked_slot() -> None:
         before = _state(trainer, 1)
         batch = Microbatch(ids, loss_mask=ids < 6, adapter_slots=slots)
         assert sft_step(trainer, [batch]).target_tokens == 5
+        torch.testing.assert_close(_state(trainer, 1), before, atol=0, rtol=0)
+        with (
+            trainer._params[1][0].register_hook(lambda g: g * float("nan")),
+            pytest.warns(RuntimeWarning, match="nonfinite"),
+        ):
+            sft_step(trainer, [Microbatch(ids, adapter_slots=slots)])
         torch.testing.assert_close(_state(trainer, 1), before, atol=0, rtol=0)
