@@ -43,6 +43,7 @@ def balanceable_routers(
     ]
 
 
+_DEFAULT_GAIN = 1.0
 _DEFAULT_BINS = 1000
 
 
@@ -50,7 +51,7 @@ _DEFAULT_BINS = 1000
 class ExpertBalanceConfig:
     """Expert load balancing for trainable routers with a selection bias."""
 
-    gain: float
+    gain: float = _DEFAULT_GAIN
     bins: int = _DEFAULT_BINS
 
     def __post_init__(self) -> None:
@@ -61,7 +62,7 @@ class ExpertBalanceConfig:
 
     @classmethod
     def quantile_balancing(
-        cls, *, gain: float = 1.0, bins: int = _DEFAULT_BINS
+        cls, *, gain: float = _DEFAULT_GAIN, bins: int = _DEFAULT_BINS
     ) -> Self:
         """Move each selection bias toward its estimated load-balancing quantile.
 
