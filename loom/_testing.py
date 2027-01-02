@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
@@ -23,10 +23,44 @@ if TYPE_CHECKING:
     )
 
     from loom import Microbatch, Trainer
+    from loom._sft import StepResult
     from loom.models.base import BuildOptions
     from loom.models.gpt_oss.model import GptOss
     from loom.models.mistral5.checkpoint import Mistral5Config
     from loom.models.qwen3.model import Qwen3
+
+
+def train_step(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    microbatches: Sequence[Microbatch],
+    *,
+    head_chunk_size: int | None = None,
+    context_group: torch.distributed.ProcessGroup | None = None,
+) -> StepResult:
+    """Keep the gradients used by the optimizer for comparison with reference models."""
+    from loom._sft import sft_step
+    from loom.train import LossReduction, Trainer
+
+    trainer = Trainer._from_prepared(
+        model,
+        optimizer,
+        context_group=context_group,
+        head_chunk_size=head_chunk_size,
+        loss_reduction=LossReduction.MEAN,
+    )
+    trainer.zero_grad()
+    grads = {}
+
+    def capture(opt: torch.optim.Optimizer, *args: Any) -> None:
+        for group in opt.param_groups:
+            grads.update((p, p.grad) for p in group["params"] if p.grad is not None)
+
+    with optimizer.register_step_pre_hook(capture):
+        result = sft_step(trainer, microbatches)
+    for p, grad in grads.items():
+        p.grad = grad
+    return result
 
 
 @contextmanager

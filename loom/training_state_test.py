@@ -7,8 +7,8 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
-from loom._sft import sft_step, train_step
-from loom._testing import build_test_gpt_oss, run_cpu_workers
+from loom._sft import sft_step
+from loom._testing import build_test_gpt_oss, run_cpu_workers, train_step
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import Microbatch
 from loom.layers.linear import Linear

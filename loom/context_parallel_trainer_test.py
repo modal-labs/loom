@@ -13,8 +13,8 @@ import torch.multiprocessing as mp
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
-from loom._sft import StepResult, train_step
-from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers
+from loom._sft import StepResult
+from loom._testing import as_replicas, build_test_gpt_oss, run_cpu_workers, train_step
 from loom.engine import (
     Microbatch,
     PackedDocuments,

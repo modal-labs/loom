@@ -10,8 +10,8 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from loom import IGNORE_INDEX, LoRAConfig, LossChunk
-from loom._sft import sft_step, train_step
-from loom._testing import build_test_gpt_oss
+from loom._sft import sft_step
+from loom._testing import build_test_gpt_oss, train_step
 from loom.engine import (
     Microbatch,
     PackedDocuments,

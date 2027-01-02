@@ -8,8 +8,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
-from loom._sft import train_step
-from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers
+from loom._testing import build_test_gpt_oss, reference_ep, run_cpu_workers, train_step
 from loom.engine import Microbatch, PackedDocuments
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention

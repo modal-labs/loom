@@ -7,8 +7,7 @@ import pytest
 import torch
 
 from loom import IGNORE_INDEX
-from loom._sft import train_step
-from loom._testing import build_test_gpt_oss
+from loom._testing import build_test_gpt_oss, train_step
 from loom.engine import Microbatch, _deterministic_training
 from loom.layers import Linear, LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
@@ -219,7 +218,7 @@ def test_combined_head_mixed_adapters_and_updated_weights(
                 ids,
                 5,
                 target_ids=ids.masked_fill(~mask, IGNORE_INDEX),
-                head_loss=_HeadLoss(lambda scores, _: -scores.sum(), scale=scale),
+                head_loss=_HeadLoss(lambda scores, _: -scores.sum() * scale),
                 vocab_size=vocab_size,
                 softcap=softcap,
                 logit_scale=logit_scale,
@@ -463,7 +462,7 @@ def test_linear_head_candidate_and_sft_gradients() -> None:
         ids,
         5,
         target_ids=ids.masked_fill(~mask, IGNORE_INDEX),
-        head_loss=_HeadLoss(lambda scores, _: -scores.sum(), scale=0.125),
+        head_loss=_HeadLoss(lambda scores, _: -scores.sum() * 0.125),
         vocab_size=251,
     )
     expected_loss = -expected[..., 0][mask].sum() * 0.125

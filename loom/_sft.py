@@ -1,37 +1,18 @@
-"""Standalone supervised fine-tuning loop shared by the example, benchmark and tracing."""
+"""Pack a batch of documents and time a supervised fine-tuning step."""
 
 from __future__ import annotations
 
-import math
-from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
-from time import perf_counter
-from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
-from torch import nn
-from torch.distributed.fsdp import FSDPModule
-from torch.nn.parallel import DistributedDataParallel
 
-from .engine import (
-    Microbatch,
-    _deterministic_training,
-    _document_routing,
-    _lora_batch,
-    _moe_replay,
-    _order_step_documents,
-    _reduce_and_clip,
-    _training_group,
-    _validate_inputs,
-    prepare_microbatch,
-)
-
-if TYPE_CHECKING:
-    from .expert_balance import ExpertBalance
-    from .train import Trainer
+from ._timing import time_step
+from .batch_order import order_adapter_microbatches
+from .engine import Microbatch
+from .train import Trainer, temporary_trainer
 
 
 @dataclass(frozen=True)
@@ -47,235 +28,96 @@ class StepResult:
     total_ms: float
 
 
-def sft_step(trainer: Trainer, microbatches: Sequence[Microbatch]) -> StepResult:
-    """Time a standalone optimizer step with a single global token mean."""
-    _require_idle(trainer)
-    adapters = getattr(trainer.model, "lora_adapters", ())
-    if any(c is not None and c.scale != 1 for c in adapters):
-        raise ValueError("Adapters with alpha != rank step through Trainer.optim_step")
-    try:
-        return train_step(
-            trainer.model,
-            trainer.optimizer,
-            microbatches,
-            head_chunk_size=trainer.head_chunk_size,
-            context_group=trainer.context_group,
-            balance=trainer._expert_balance,
+def order_step_documents(
+    trainer: Trainer,
+    microbatches: Sequence[Microbatch],
+) -> tuple[Sequence[Microbatch], list[tuple[int, ...]] | None]:
+    """Repack across microbatches only when multiple adapters share the model."""
+    if getattr(trainer.model, "num_adapters", 0) <= 1:
+        return microbatches, None
+    cp = trainer.context_group.size() if trainer.context_group else 1
+    return order_adapter_microbatches(
+        microbatches,
+        group=trainer.training_group,
+        cp_alignment=2 * cp if cp > 1 else 1,
+    )
+
+
+def sft_step(
+    trainer: Trainer,
+    microbatches: Sequence[Microbatch],
+    *,
+    phase_observer: Callable[[str], AbstractContextManager] | None = None,
+) -> StepResult:
+    """Train each adapter on its own target mean and report the overall token mean."""
+    _require_idle(trainer, microbatches)
+    batches, _ = order_step_documents(trainer, microbatches)
+    with time_step(trainer, phase_observer) as timer:
+        with _accumulate(trainer):
+            losses = [trainer.forward_backward(batch).loss for batch in batches]
+        with timer.measure("optimizer"):
+            metrics = trainer.optim_step()
+
+    if not metrics.target_tokens:
+        raise ValueError(
+            "an optimizer step needs at least one selected next-token target"
         )
-    finally:
-        # A failed step must not block the next one with its own gradients.
-        trainer.zero_grad()
+    # Each context-parallel rank has the full loss for its replica.
+    loss = torch.stack(losses).sum()
+    cp = trainer.context_group.size() if trainer.context_group else 1
+    if trainer.training_group is not None:
+        dist.all_reduce(loss, group=trainer.training_group)
+    return StepResult(
+        loss=loss.item() / (cp * metrics.target_tokens),
+        grad_norm=metrics.grad_norm,
+        target_tokens=metrics.target_tokens,
+        forward_ms=timer.elapsed_ms("forward"),
+        backward_ms=timer.elapsed_ms("backward"),
+        optimizer_ms=timer.elapsed_ms("optimizer"),
+        total_ms=timer.total_ms,
+    )
 
 
 def warmup(trainer: Trainer, microbatches: Sequence[Microbatch]) -> None:
     """Compile a complete SFT step without changing weights, optimizer or RNG state."""
-    from .train import temporary_update
-
-    _require_idle(trainer)
-    with temporary_update(trainer.model, trainer.optimizer) as scratch:
-        train_step(
-            trainer.model,
-            scratch,
-            microbatches,
-            head_chunk_size=trainer.head_chunk_size,
-            context_group=trainer.context_group,
-        )
+    _require_idle(trainer, microbatches)
+    with temporary_trainer(trainer) as scratch:
+        sft_step(scratch, microbatches)
 
 
-def _require_idle(trainer: Trainer) -> None:
-    if trainer._writer is not None:
-        trainer._writer.fence(range(len(trainer._params)))
+def _any_rank(trainer: Trainer, *flags: bool) -> Sequence[bool]:
+    if trainer.training_group is None:
+        return flags
+    status = torch.tensor(flags, device=next(trainer.model.parameters()).device)
+    dist.all_reduce(status, op=dist.ReduceOp.MAX, group=trainer.training_group)
+    return status.tolist()
+
+
+@contextmanager
+def _accumulate(trainer: Trainer) -> Generator[None]:
+    # Independent replicas validate their own inputs. If one fails, all
+    # ranks must discard their gradients before the optimizer collectives.
+    complete = False
+    try:
+        yield
+        complete = True
+    finally:
+        if _any_rank(trainer, not complete)[0]:
+            trainer.zero_grad()
+            if complete:
+                raise ValueError("Another replica failed during forward_backward")
+
+
+def _require_idle(trainer: Trainer, batches: Sequence[Microbatch]) -> None:
     pending = any(
         p.grad is not None
         for group in trainer.optimizer.param_groups
         for p in group["params"]
     )
-    if trainer._group is not None:
-        # An adapter may have gradients on one replica only. Agree before a
-        # peer enters the step's collectives.
-        status = trainer._counts.new_tensor(pending)
-        dist.all_reduce(status, op=dist.ReduceOp.MAX, group=trainer._group)
-        pending = bool(status.item())
+    empty, pending = _any_rank(trainer, not batches, pending)
+    if empty:
+        raise ValueError("a step requires at least one microbatch on every rank")
     if pending:
         raise RuntimeError(
             "Finish or discard accumulated gradients before a standalone step"
         )
-
-
-@contextmanager
-def _accumulate_gradients(model: nn.Module) -> Generator[None]:
-    """Accumulate LoRA locally in microbatch order before the final reduction."""
-    if isinstance(model, FSDPModule) and getattr(model, "num_adapters", 0):
-        # Deferred reduction keeps the unsharded gradients alive. For full
-        # training, reduce-scatter every backward to bound that memory instead.
-        model.set_requires_gradient_sync(False)
-        try:
-            yield
-        finally:
-            model.set_requires_gradient_sync(True)
-    else:
-        yield
-
-
-class _Clock:
-    """CUDA event intervals on the training stream, or wall time on CPU."""
-
-    def __init__(self, device: torch.device) -> None:
-        self.intervals = defaultdict(list)
-        self.stream = (
-            torch.cuda.current_stream(device) if device.type == "cuda" else None
-        )
-
-    def mark(self) -> float | torch.cuda.Event:
-        if self.stream is None:
-            return perf_counter()
-        event = torch.cuda.Event(enable_timing=True)
-        event.record(self.stream)
-        return event
-
-    def sync(self) -> None:
-        if self.stream is not None:
-            self.stream.synchronize()
-
-    def elapsed_ms(self, phase: str) -> float:
-        intervals = self.intervals[phase]
-        if self.stream is None:
-            return sum((end - start) * 1000 for start, end in intervals)
-        return sum(start.elapsed_time(end) for start, end in intervals)
-
-
-@_deterministic_training()
-def train_step(
-    model: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    microbatches: Sequence[Microbatch],
-    *,
-    head_chunk_size: int | None = None,
-    context_group: dist.ProcessGroup | None = None,
-    balance: ExpertBalance | None = None,
-    phase_observer: Callable[[str], AbstractContextManager] | None = None,
-) -> StepResult:
-    """Accumulate one gradient per valid target and take one optimizer step.
-
-    All contributing ranks must enter the step with the same positive number of
-    microbatches. Counts and sequence lengths may differ, including zero
-    selected targets on some ranks. Inputs must already be on the model device.
-    Loom models chunk the vocabulary projection by default. Zero selects full logits.
-    CP ranks receive identical logical microbatches within each context group.
-    Configure EP and FSDP before training_optimizer, which also registers replicas.
-    """
-    from .loss import _sft_objective
-    from .models.base import Model
-
-    if len(microbatches) == 0:
-        raise ValueError("a step requires at least one microbatch")
-    if isinstance(model, DistributedDataParallel):
-        # Its token counts would stay local while the wrapper averages gradients.
-        raise TypeError(
-            "Loom reduces replica gradients itself. Give training_optimizer "
-            "and train_step the model, not a DistributedDataParallel wrapper"
-        )
-    if not isinstance(model, Model):
-        raise TypeError("train_step requires a loom.models.Model")
-    device = microbatches[0].input_ids.device
-    if any(batch.input_ids.device != device for batch in microbatches):
-        raise ValueError("all microbatches must be on the same device")
-    group = _training_group(model)
-    if head_chunk_size is None:
-        head_chunk_size = model.default_head_chunk_size
-    if head_chunk_size < 0:
-        raise ValueError("head_chunk_size must be nonnegative")
-    world_size = dist.get_world_size(group) if group is not None else 1
-    if context_group is not None and dist.get_world_size(context_group) > 1:
-        if group is None or not set(
-            dist.get_process_group_ranks(context_group)
-        ).issubset(dist.get_process_group_ranks(group)):
-            raise ValueError(
-                "context-parallel training requires a training group covering every context rank"
-            )
-    microbatches, _ = _order_step_documents(model, microbatches, context_group)
-    batches = [
-        prepare_microbatch(batch, context_group, pad_token_id=model.pad_token_id)
-        for batch in microbatches
-    ]
-    clock = _Clock(device)
-    clock.sync()  # Exclude prior work such as input preparation.
-    start = perf_counter()
-    counts = _validate_inputs(model, microbatches, group, prepared=batches)
-    target_tokens = sum(counts)
-    if target_tokens == 0:
-        raise ValueError(
-            "an optimizer step needs at least one selected next-token target"
-        )
-
-    # FSDP and the local reducer both average over the full training group.
-    scale = world_size / target_tokens
-
-    @contextmanager
-    def measure(phase: str) -> Generator[None]:
-        begin = clock.mark()
-        with phase_observer(phase) if phase_observer is not None else nullcontext():
-            yield
-        clock.intervals[phase].append((begin, clock.mark()))
-
-    optimizer.zero_grad(set_to_none=True)
-    losses = []
-    for i, batch in enumerate(batches):
-        last = i + 1 == len(batches)
-        routing = _document_routing(model, microbatches[i], batch, context_group)
-        with (
-            nullcontext() if last else _accumulate_gradients(model),
-            _moe_replay(model, microbatches[i].sr_seed),
-        ):
-            with (
-                measure("forward"),
-                balance.collect_batch(batch) if balance else nullcontext(),
-            ):
-                loss, value = _sft_objective(
-                    model, _lora_batch(batch, routing), head_chunk_size, scale
-                )
-            with measure("backward"):
-                loss.backward()
-                if balance is not None:
-                    balance.accumulate()
-        # Release AccumulateGrad before the next forward. The shared expert
-        # projections switch streams when crossing the graph size limit.
-        del loss
-        losses.append(value)
-    with measure("optimizer"):
-        if 0 in counts:
-            from .adapters import parameters_by_slot
-
-            # A zero gradient still advances Adam momentum and weight decay.
-            slots = parameters_by_slot(model, optimizer)
-            for count, params in zip(counts, slots, strict=True):
-                if not count:
-                    for p in params:
-                        p.grad = None
-        parameters = [
-            p
-            for g in optimizer.param_groups
-            for p in g["params"]
-            if p.requires_grad or p.grad is not None
-        ]
-        norm = _reduce_and_clip(model, optimizer, [parameters], {0: 1.0}).get(0)
-        grad_norm = norm.item() if norm is not None else 0.0
-        if not math.isfinite(grad_norm):
-            raise FloatingPointError("Nonfinite gradients in standalone training step")
-        with balance.update(group) if balance else nullcontext():
-            optimizer.step()
-    clock.sync()
-    total_ms = (perf_counter() - start) * 1000
-    # Metric-only collectives and host logging belong outside the step timing.
-    loss_total = torch.stack(losses).sum()
-    if group is not None:
-        dist.all_reduce(loss_total, group=group)
-    return StepResult(
-        loss=loss_total.item() / target_tokens,
-        grad_norm=grad_norm,
-        target_tokens=target_tokens,
-        forward_ms=clock.elapsed_ms("forward"),
-        backward_ms=clock.elapsed_ms("backward"),
-        optimizer_ms=clock.elapsed_ms("optimizer"),
-        total_ms=total_ms,
-    )

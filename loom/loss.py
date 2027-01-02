@@ -99,14 +99,12 @@ class MicrobatchResult:
 
 def _run_head(
     model: nn.Module, batch: dict, chunk_size: int, objective: _HeadLoss
-) -> tuple[Tensor, Tensor]:
-    """Return the loss for backward and the original sum for reporting."""
-    scale = objective.scale
+) -> Tensor:
     if chunk_size:
         loss = _forward_batch(model, batch, chunk_size, objective)
         if loss.ndim:
             raise ValueError("A model accepting head_loss must return a scalar")
-        return loss, loss.detach() if scale == 1 else loss.detach() / scale
+        return loss
 
     output = _forward_batch(model, batch, 0)
     targets = batch["target_ids"]
@@ -115,24 +113,7 @@ def _run_head(
     values = output[:, : targets.size(1)].flatten(0, 1).float()
     if not objective.needs_logits:
         values = selected_logprobs(values, targets.flatten(0, 1))
-    total = objective.fn(values, 0)
-    return total * scale, total.detach()
-
-
-def _cross_entropy(scores: Tensor, mask: Tensor) -> Tensor:
-    return -scores.masked_fill(~mask, 0).sum()
-
-
-def _sft_objective(
-    model: nn.Module, batch: dict, chunk_size: int, scale: float
-) -> tuple[Tensor, Tensor]:
-    """Standalone training only needs a scalar and its unnormalized value."""
-    mask = batch["target_mask"].flatten(0, 1)
-
-    def objective(scores: Tensor, start: int) -> Tensor:
-        return _cross_entropy(scores, mask[start : start + scores.size(0)])
-
-    return _run_head(model, batch, chunk_size, _HeadLoss(objective, scale=scale))
+    return objective.fn(values, 0)
 
 
 def microbatch_loss(
@@ -157,7 +138,7 @@ def microbatch_loss(
         scores.flatten(0, 1)[section].copy_(selected.detach())
         active = mask[section]
         if fn is None:
-            return _cross_entropy(selected, active)
+            return -selected.masked_fill(~active, 0).sum()
         result = fn(LossChunk(values, selected, labels[section], active, rows[section]))
         loss, log = result if isinstance(result, tuple) else (result, {})
         if not isinstance(loss, Tensor) or loss.ndim:
@@ -186,7 +167,7 @@ def microbatch_loss(
             dest.copy_(value.detach())
         return loss
 
-    loss, _ = _run_head(
+    loss = _run_head(
         model, batch, chunk_size, _HeadLoss(objective, needs_logits=fn is not None)
     )
     if fn is None:

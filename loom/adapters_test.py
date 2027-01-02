@@ -108,14 +108,17 @@ def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
     with Trainer(model) as trainer:
         for group in trainer.optimizer.param_groups:
             group.update(eps=EPS, weight_decay=0.3)
-        for _ in range(2):
-            trainer.forward_backward(Microbatch(A))
-            metrics = trainer.optim_step(max_grad_norm=0.05)
+        for clip in (0.05, None):
+            if clip is None:
+                metrics = sft_step(trainer, [Microbatch(A)])
+            else:
+                trainer.forward_backward(Microbatch(A))
+                metrics = trainer.optim_step(max_grad_norm=clip)
             adam.zero_grad(set_to_none=True)
             scaled = {name: 4 * serial.get_parameter(name) for name in outputs}
             logits = torch.func.functional_call(serial, scaled, (A,))
             F.cross_entropy(logits[0, :-1], A[0, 1:]).backward()
-            norm = torch.nn.utils.clip_grad_norm_(leaves, 0.05)
+            norm = torch.nn.utils.clip_grad_norm_(leaves, clip or float("inf"))
             adam.step()
             assert metrics.grad_norm == pytest.approx(norm.item(), rel=1e-5)
 
@@ -151,8 +154,6 @@ def test_alpha_matches_a_scaled_forward_and_round_trips(tmp_path: Path) -> None:
         trainer.load_adapter(tmp_path / "adapter", optimizer_state=True)
         for name, p in model.named_parameters():
             torch.testing.assert_close(p, live[name], atol=0, rtol=0, msg=name)
-        with pytest.raises(ValueError, match="Trainer.optim_step"):
-            sft_step(trainer, [Microbatch(A)])
 
 
 def test_mixed_alphas_scale_each_expert_and_dense_factor_once() -> None:

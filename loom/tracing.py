@@ -11,15 +11,17 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.profiler import ProfilerActivity, profile, supported_activities
 
-from ._sft import train_step
-from .engine import Microbatch, _order_step_documents, context_token_counts
+from .engine import Microbatch, context_token_counts
+
+if TYPE_CHECKING:
+    from .train import Trainer
 
 # Autograd can execute backward and checkpoint recomputation on worker threads.
 _cpu_operator_traces: set[object] = set()
@@ -164,16 +166,16 @@ def _decoder_ranges(
 
 
 def _capture_phases(
-    model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    trainer: Trainer,
     batches: Sequence[Microbatch],
-    head_chunk_size: int | None,
     names: set[str],
     sequence_lengths: Sequence[Sequence[int]] | None,
     path: Path,
-    context_group: dist.ProcessGroup | None,
 ) -> None:
     """Bracket actual training phases on the host and current CUDA stream."""
+    from ._sft import order_step_documents, sft_step
+
+    context_group = trainer.context_group
     if sequence_lengths is not None:
         if len(sequence_lengths) != len(batches):
             raise ValueError("Expected document lengths for each microbatch")
@@ -193,7 +195,7 @@ def _capture_phases(
             ):
                 raise ValueError("Document lengths do not fit the input tensors")
 
-    batches, order = _order_step_documents(model, batches, context_group)
+    batches, order = order_step_documents(trainer, batches)
     if order is not None and sequence_lengths is not None:
         real_lengths = [n for lengths in sequence_lengths for n in lengths]
         sequence_lengths = [
@@ -313,14 +315,7 @@ def _capture_phases(
             )
 
     enter = perf_counter_ns()
-    result = train_step(
-        model,
-        optimizer,
-        batches,
-        head_chunk_size=head_chunk_size,
-        phase_observer=observe,
-        context_group=context_group,
-    )
+    result = sft_step(trainer, batches, phase_observer=observe)
     leave = perf_counter_ns()
     if stream is not None:
         stream.synchronize()
@@ -492,6 +487,9 @@ def capture_trace(
     sequence_lengths: Sequence[Sequence[int]] | None = None,
 ) -> None:
     """Run one update on all ranks. Each caller supplies a distinct trace path."""
+    from ._sft import sft_step
+    from .train import LossReduction, Trainer
+
     path = Path(path)
     if not path.name.endswith((".json", ".json.gz")):
         raise ValueError("Trace path must end in .json or .json.gz")
@@ -507,21 +505,19 @@ def capture_trace(
     if with_stack and "cpu" not in names:
         raise ValueError("Stack capture requires the cpu trace activity")
     path.parent.mkdir(parents=True, exist_ok=True)
+    trainer = Trainer._from_prepared(
+        model,
+        optimizer,
+        context_group=context_group,
+        head_chunk_size=head_chunk_size,
+        loss_reduction=LossReduction.MEAN,
+    )
     if mode == "phases":
         if with_stack:
             raise ValueError("Stack capture requires operators trace mode")
         with TemporaryDirectory(dir=path.parent) as staging:
             trace = Path(staging) / path.name
-            _capture_phases(
-                model,
-                optimizer,
-                batches,
-                head_chunk_size,
-                names,
-                sequence_lengths,
-                trace,
-                context_group,
-            )
+            _capture_phases(trainer, batches, names, sequence_lengths, trace)
             trace.replace(path)
         return
     if labels not in ("layers", "all"):
@@ -547,14 +543,7 @@ def capture_trace(
         record_adapter_ranges() if "cpu" in names else nullcontext(),
         _decoder_ranges(model) if "cpu" in names else nullcontext() as observe,
     ):
-        train_step(
-            model,
-            optimizer,
-            batches,
-            head_chunk_size=head_chunk_size,
-            phase_observer=observe,
-            context_group=context_group,
-        )
+        sft_step(trainer, batches, phase_observer=observe)
     with TemporaryDirectory(dir=path.parent) as staging:
         trace = Path(staging) / path.name
         if "cpu" in names and ("cuda" in names or labels == "layers"):
