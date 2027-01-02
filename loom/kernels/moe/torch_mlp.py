@@ -14,7 +14,7 @@ from ...block_scaled_tensor import BlockScaledTensor
 from ...layers.moe_config import MoEGradKeys
 from ...numerics import DType
 from ..autograd import Function, FunctionCtx
-from .capture import project_down_lora
+from .capture import live_moe_rows
 from .lora import expert_factors, grouped_deltas
 
 
@@ -215,7 +215,6 @@ def torch_mlp(
     if da is not None:
         if z is None:
             z = grouped_linear(act, da, lora_ends, use_cute=True)
-        if adapter_ends is not None:
-            return y + shared_adapter_linear(z, db, F.pad(adapter_ends, (1, 0)))
-        y = y + project_down_lora(z, db)
+        cu = F.pad(adapter_ends, (1, 0)) if adapter_ends is not None else None
+        y = y + shared_adapter_linear(z, db, cu, live=live_moe_rows())
     return y

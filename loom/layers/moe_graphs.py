@@ -56,7 +56,6 @@ class _Factors:
     ) -> None:
         self.variable = variable
         self.mixed = bool(lora) and lora[0].ndim == 3
-        self.deferred = bool(lora) and not self.mixed
         self.values = tuple(
             # A BF16 .to() must not alias shared staging on the backward tape.
             torch.empty_like(
@@ -100,10 +99,7 @@ class _LayerBuffers:
         scores = self.scores[:n].requires_grad_()
         w = self.weights.for_capture()
         factors = self.factors
-        params = tuple(
-            p.detach().requires_grad_(not factors.deferred or p.ndim == 3)
-            for p in factors.values
-        )
+        params = tuple(p.detach().requires_grad_() for p in factors.values)
         # Establish x's autograd edge before source LoRA forks to its own stream.
         y = run_moe(
             plan,
@@ -119,8 +115,7 @@ class _LayerBuffers:
             lora=params or None,
             adapter_slots=self.slots[:n] if factors.mixed else None,
         )
-        inner = (p for p in params if p.requires_grad)
-        return y, (x, scores, *inner, *w.parameters())
+        return y, (x, scores, *params, *w.parameters())
 
 
 def _live_blocks(pool: torch.cuda._POOL_HANDLE, device: torch.device) -> dict[int, int]:
@@ -227,7 +222,6 @@ class _ReplayCtx(
 ):
     graphs: _GraphPair
     tokens: int
-    maximum: int
     refresh: Callable[[], None] | None
 
 
@@ -241,13 +235,11 @@ class _Replay(Function):
         ids: Tensor,
         scores: Tensor,
         slots: Tensor | None,
-        maximum: int,
         *params: Tensor,
     ) -> Tensor:
         ctx.refresh = refresh
         ctx.graphs = graphs
         ctx.tokens = x.size(0)
-        ctx.maximum = maximum
         layer = graphs.layer
         lora = params[: len(layer.factors.values)]
         output = graphs.replay_forward(x, ids, scores, slots, lora)
@@ -285,15 +277,7 @@ class _Replay(Function):
         dx = gx[:n].clone(memory_format=torch.contiguous_format)
         ds = gs[:n].clone(memory_format=torch.contiguous_format)
         dw = tuple(g.clone() for g in weights)
-        if factors.deferred:
-            # Interleave the deferred outer LoRA gradients with the inner ones.
-            *source, down = layer.capture.lora_gradients(
-                layer.x[:n], factors.values[0].size(0), ctx.maximum
-            )
-            i = len(source)
-            pairs = zip(source, dw[:i], strict=True)
-            dw = (*(g for pair in pairs for g in pair), dw[i], down, *dw[i + 1 :])
-        return None, None, dx, None, ds, None, None, *dw
+        return None, None, dx, None, ds, None, *dw
 
 
 class MoEGraphs:
@@ -434,7 +418,6 @@ class MoEGraphs:
             ids,
             scores,
             slots,
-            maximum,
             *(lora or ()),
             *weights.parameters(),
         )
@@ -446,21 +429,8 @@ class MoEGraphs:
         staging = self.staging
         self._check_storage(plan)
         self.staging = staging
-        peer = plan._peer
-        factors = self.pending[0][1]
-        rank = factors.values[0].size(0) if factors.deferred else 0
-        down_rank = rank
-        if rank and plan.backend == "cute":
-            down_rank = peer.rank if peer is not None else (rank + 7) // 8 * 8
         capture = self.capture = MoECapture(
-            self.device,
-            self.limit,
-            self.hidden,
-            self.topk,
-            rank,
-            down_rank,
-            plan.activation.gated,
-            self.recompute,
+            self.device, self.limit, self.hidden, self.topk, self.recompute
         )
         pool = torch.cuda.graph_pool_handle()
         stream = torch.cuda.Stream(device=self.device)

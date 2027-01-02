@@ -13,6 +13,7 @@ from torch import Tensor
 
 from ..block_scaled_tensor import BlockScaledTensor
 from ..flops import FlopBatch, FlopCount
+from ..kernels.grouped_linear import shared_adapter_linear
 from ..kernels.moe.capture import current_capture
 from ..kernels.moe.lora import source_weight
 from ..kernels.moe.routing.rows import (
@@ -27,8 +28,8 @@ from ..kernels.moe.weights.blockscaled import (
 )
 from ..numerics import DType
 from .adapter_routing import expert_batch
-from .linear import linear_flops, project_lora_a
-from .mixed_lora import project_by_adapter, validate_mixed_lora
+from .linear import _replay_input, linear_flops
+from .mixed_lora import validate_mixed_lora
 from .moe_config import MoEActivation, MoEGradKeys
 
 if TYPE_CHECKING:
@@ -94,12 +95,17 @@ def _project_source(
 ) -> Tensor:
     with torch.profiler.record_function("loom.moe.source_lora_A"):
         weight = source_weight(lora)
+        cu = None
         if adapter_slots is not None:
-            return project_by_adapter(rows, weight, adapter_slots)
-        low = project_lora_a(rows, weight.to(rows.dtype))
-        if (capture := current_capture()) is not None:
-            low.register_hook(capture.save_gate)
-        return low
+            ids = torch.arange(
+                weight.size(0) + 1, device=rows.device, dtype=adapter_slots.dtype
+            )
+            cu = torch.searchsorted(adapter_slots, ids, out_int32=True)
+        capture = current_capture()
+        live = capture.live_rows // capture.topk if capture is not None else None
+        return shared_adapter_linear(
+            rows, weight, cu, live=live, replay=_replay_input(rows, weight)
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

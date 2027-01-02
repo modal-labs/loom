@@ -8,9 +8,10 @@ import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from ..hardware import training_gpu_family
 from ..tracing import adapter_range
 from .autograd import Function, FunctionCtx
-from .lora import NormReplay, weight_gradient
+from .lora import NormReplay, lora_linear, weight_gradient
 
 
 def split_mm(rows: Tensor, bank: Tensor, *, offs: Tensor) -> Tensor:
@@ -82,53 +83,77 @@ def _factor_bank(bank: Tensor) -> Tensor:
     return bank.flatten(0, 1).contiguous() if bank.ndim == 4 else bank
 
 
+class _FactorCtx(FunctionCtx[Tensor, Tensor, Tensor | None, Tensor | None]):
+    normalize: Callable[[Tensor], Tensor] | None
+
+
 class FactorProjection(Function):
-    """Grouped CuTe projection, optionally sharing a bank across experts."""
+    """Project expert or shared adapter factors, with independent dW row boundaries."""
 
     @staticmethod
-    def forward(ctx: FunctionCtx, x: Tensor, bank: Tensor, cu: Tensor) -> Tensor:
+    def forward(
+        ctx: _FactorCtx,
+        x: Tensor,
+        bank: Tensor,
+        cu: Tensor | None,
+        reduction: Tensor | None = None,
+        replay: NormReplay | None = None,
+    ) -> Tensor:
         from .quack import gemm
 
         if bank.ndim == 4:
             # [experts, adapters, hidden, rank] with a zero expert stride.
             bank = bank[0].to(x.dtype).expand_as(bank)
-        ctx.save_for_backward(x, bank, cu)
+        saved, ctx.normalize = (x, None) if replay is None else replay
+        ctx.save_for_backward(saved, bank, cu, reduction)
+        if cu is None:
+            return F.linear(x, bank)
         return gemm(x, _factor_bank(bank).mT, cu_seqlens_m=cu, tuned=False)
 
     @staticmethod
     def backward(
-        ctx: FunctionCtx, grad: Tensor
-    ) -> tuple[Tensor | None, Tensor | None, None]:
-        x, bank, cu = ctx.saved_tensors
+        ctx: _FactorCtx, grad: Tensor
+    ) -> tuple[Tensor | None, Tensor | None, None, None, None]:
+        x, bank, cu, reduction = ctx.saved_tensors
+        if ctx.normalize is not None:
+            x = ctx.normalize(x).flatten(0, -2)
         dx, dw = factor_gradients(
             grad,
             x,
             bank,
             cu,
+            reduction=reduction,
             input_grad=ctx.needs_input_grad[0],
             weight_grad=ctx.needs_input_grad[1],
         )
-        return dx, dw.view_as(bank) if dw is not None else None, None
+        return dx, dw.view_as(bank) if dw is not None else None, None, None, None
 
 
 def factor_gradients(
     grad: Tensor,
     x: Tensor,
     bank: Tensor,
-    cu: Tensor,
+    cu: Tensor | None,
     *,
     input_grad: bool,
     weight_grad: bool,
+    reduction: Tensor | None = None,
 ) -> tuple[Tensor | None, Tensor | None]:
-    from .quack import gemm
+    from .quack import adapter_weight_gradient, gemm
 
     grad = grad.contiguous()
-    dx = (
-        gemm(grad, _factor_bank(bank), cu_seqlens_m=cu, tuned=False)
-        if input_grad
-        else None
-    )
-    dw = gemm(grad.T, x, cu_seqlens_k=cu, tuned=False) if weight_grad else None
+    dx = dw = None
+    if input_grad:
+        dx = (
+            grad @ bank
+            if cu is None
+            else gemm(grad, _factor_bank(bank), cu_seqlens_m=cu, tuned=False)
+        )
+    if weight_grad:
+        if reduction is not None:
+            dw = adapter_weight_gradient(grad, x, reduction)
+        else:
+            dw = gemm(grad.T, x, cu_seqlens_k=cu, tuned=False)
     return dx, dw
 
 
@@ -138,7 +163,7 @@ def _use_grouped_mm(x: Tensor) -> bool:
 
 def _align_grouped(x: Tensor, weights: Tensor) -> tuple[Tensor, Tensor]:
     """Pad BF16 GEMM operands to 16-byte strides without changing parameter shapes."""
-    pad_in, pad_out = -weights.size(2) % 8, -weights.size(1) % 8
+    pad_in, pad_out = -weights.size(-1) % 8, -weights.size(-2) % 8
     if pad_in or pad_out:
         weights = F.pad(weights, (0, pad_in, 0, pad_out))
     if pad_in:
@@ -146,18 +171,55 @@ def _align_grouped(x: Tensor, weights: Tensor) -> tuple[Tensor, Tensor]:
     return x, weights
 
 
-def shared_adapter_linear(x: Tensor, weights: Tensor, cu: Tensor) -> Tensor:
-    """Apply [adapter, out, in] in (expert, adapter) order, saving one bank."""
-    experts = (cu.numel() - 1) // weights.size(0)
-    if not _use_grouped_mm(x):
-        bank = weights.expand(experts, *weights.shape).flatten(0, 1)
-        return split_mm(x, bank.to(x.dtype).mT, offs=cu[1:])
-    outputs = weights.size(1)
+def shared_adapter_linear(
+    x: Tensor,
+    weights: Tensor,
+    cu: Tensor | None,
+    *,
+    live: Tensor | None = None,
+    replay: NormReplay | None = None,
+) -> Tensor:
+    """Apply shared adapter factors to source tokens or expert-sorted routes."""
+    if weights.ndim == 2:
+        weights = weights.to(x.dtype)
+        if (
+            not _use_grouped_mm(x)
+            or torch.is_autocast_enabled("cuda")
+            or not x.size(0)
+            or training_gpu_family(x.device) is None
+        ):
+            return lora_linear(x, weights, replay=replay)
+        cu = None
+    else:
+        assert cu is not None
+        if not x.size(0):
+            return F.linear(x, weights[0].to(x.dtype))
+        experts = (cu.numel() - 1) // weights.size(0)
+        if not _use_grouped_mm(x):
+            bank = weights.expand(experts, *weights.shape).flatten(0, 1)
+            return split_mm(x, bank.to(x.dtype).mT, offs=cu[1:])
+
+    # Forward and dX cover the whole bucket. Split-K for dW must see the
+    # original group lengths, including empty groups, even on a padded replay.
+    if cu is None:
+        reduction = (
+            torch.arange(
+                0, x.size(0) + 1, x.size(0), device=x.device, dtype=torch.int32
+            )
+            if live is None
+            else F.pad(live.int().view(1), (1, 0))
+        )
+    else:
+        reduction = cu if live is None else cu.clamp_max(live)
+    outputs, inputs = weights.shape[-2:]
     x, weights = _align_grouped(x, weights)
-    # Keep the expert dimension as a view. ExpandBackward sums the per-expert
-    # gradients after the cast back to the original adapter dtype.
-    bank = weights.expand(experts, *weights.shape)
-    out = FactorProjection.apply(x.contiguous(), bank, cu)
+    if x.size(1) != inputs:
+        # Normalization replay reconstructs the unpadded input.
+        replay = None
+    if cu is not None:
+        # ExpandBackward sums the per-expert gradients after the FP32 cast.
+        weights = weights.expand(experts, *weights.shape)
+    out = FactorProjection.apply(x.contiguous(), weights, cu, reduction, replay)
     return out[:, :outputs]
 
 

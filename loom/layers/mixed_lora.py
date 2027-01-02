@@ -6,9 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
-from torch.nn import functional as F
 
-from ..kernels.grouped_linear import grouped_linear
 from ..kernels.moe.lora import validate_factors
 
 if TYPE_CHECKING:
@@ -54,14 +52,3 @@ def validate_mixed_lora(
         torch._assert_async(valid, message)
     elif not valid:
         raise ValueError(message)
-
-
-def project_by_adapter(rows: Tensor, weights: Tensor, slots: Tensor) -> Tensor:
-    """Project contiguous source spans directly with their adapter's weight."""
-    if not rows.size(0):
-        return F.linear(rows, weights[0].to(rows.dtype))
-    ends = torch.searchsorted(
-        slots,
-        torch.arange(1, weights.size(0) + 1, device=slots.device, dtype=slots.dtype),
-    ).int()
-    return grouped_linear(rows, weights, ends, use_cute=True)
