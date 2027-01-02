@@ -220,18 +220,18 @@ We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 expert weights and MXFP8 ac
 
 | GPUs | Tokens/GPU | MoE | Peak HBM (GiB) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 23.0 / 26.1 | 22.33% | 29,098 | 15,883 |
-| 2× B300 | 8,192 | Graph | 30.0 / 34.5 | 30.72% | 40,035 | 28,146 |
-| 2× B300 | 16,384 | Graph | 43.8 / 49.2 | 36.19% | 47,174 | 44,985 |
-| 2× B300 | 32,768 | Eager | 67.1 / 76.9 | 39.57% | 51,579 | 51,406 |
-| 2× B300 | 65,536 | Eager | 118.5 / 133.5 | 41.85% | 54,540 | 54,506 |
-| 2× GB200 | 4,096 | Graph | 23.0 / 26.1 | 12.38% | 17,924 | 8,981 |
-| 2× GB200 | 8,192 | Graph | 30.0 / 34.5 | 27.09% | 39,237 | 24,893 |
-| 2× GB200 | 16,384 | Graph | 43.8 / 49.5 | 30.75% | 44,535 | 37,300 |
-| 2× GB200 | 32,768 | Eager | 67.1 / 76.6 | 30.98% | 44,869 | 45,077 |
-| 2× GB200 | 65,536 | Eager | 118.5 / 133.5 | 36.95% | 53,508 | 53,549 |
+| 2× B300 | 4,096 | Graph | 23.0 / 26.2 | 27.64% | 36,028 | 29,904 |
+| 2× B300 | 8,192 | Graph | 30.0 / 34.8 | 32.09% | 41,827 | 41,902 |
+| 2× B300 | 16,384 | Graph | 43.8 / 50.2 | 36.06% | 46,998 | 48,545 |
+| 2× B300 | 32,768 | Eager | 67.1 / 78.9 | 39.05% | 50,894 | 50,977 |
+| 2× B300 | 65,536 | Eager | 118.5 / 134.9 | 40.95% | 53,378 | 53,412 |
+| 2× GB200 | 4,096 | Graph | 23.0 / 26.0 | 18.61% | 26,949 | 14,331 |
+| 2× GB200 | 8,192 | Graph | 30.0 / 34.5 | 27.71% | 40,129 | 27,162 |
+| 2× GB200 | 16,384 | Graph | 43.8 / 49.0 | 32.57% | 47,169 | 43,076 |
+| 2× GB200 | 32,768 | Eager | 67.1 / 75.6 | 35.14% | 50,893 | 51,549 |
+| 2× GB200 | 65,536 | Eager | 118.5 / 134.8 | 37.59% | 54,442 | 54,148 |
 
-Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory per GPU.
+Both modes used the same host and training state with graphs resident. We pinned each rank to four CPU cores local to its GPU. The 4,096-token rows include measurements from the start and end of each sweep. Peak HBM shows allocated / reserved memory per GPU.
 
 ## Configuration
 
