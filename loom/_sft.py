@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -50,21 +51,33 @@ def sft_step(
     phase_observer: Callable[[str], AbstractContextManager] | None = None,
 ) -> StepResult:
     """Train each adapter on its own target mean and report the overall token mean."""
+    cp = trainer.context_group.size() if trainer.context_group else 1
+    if cp > 1 and trainer.training_group is None:
+        raise ValueError("Context-parallel training requires a training group")
     _require_idle(trainer, microbatches)
     batches, _ = order_step_documents(trainer, microbatches)
-    with time_step(trainer, phase_observer) as timer:
-        with _accumulate(trainer):
-            losses = [trainer.forward_backward(batch).loss for batch in batches]
-        with timer.measure("optimizer"):
-            metrics = trainer.optim_step()
+    try:
+        with time_step(trainer, phase_observer) as timer:
+            with _accumulate(trainer):
+                losses = [trainer.forward_backward(batch).loss for batch in batches]
+            with timer.measure("optimizer"):
+                metrics = trainer.optim_step()
+    except BaseException:
+        trainer.zero_grad()
+        raise
 
     if not metrics.target_tokens:
         raise ValueError(
             "an optimizer step needs at least one selected next-token target"
         )
+    if metrics.skipped_slots:
+        warnings.warn(
+            f"Skipped adapters with nonfinite gradients: {metrics.skipped_slots}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     # Each context-parallel rank has the full loss for its replica.
     loss = torch.stack(losses).sum()
-    cp = trainer.context_group.size() if trainer.context_group else 1
     if trainer.training_group is not None:
         dist.all_reduce(loss, group=trainer.training_group)
     return StepResult(
@@ -95,17 +108,15 @@ def _any_rank(trainer: Trainer, *flags: bool) -> Sequence[bool]:
 
 @contextmanager
 def _accumulate(trainer: Trainer) -> Generator[None]:
-    # Independent replicas validate their own inputs. If one fails, all
-    # ranks must discard their gradients before the optimizer collectives.
-    complete = False
+    # Agree on input rejections before the optimizer collectives. Propagate
+    # execution failures immediately as peers may still be inside the model.
     try:
         yield
-        complete = True
-    finally:
-        if _any_rank(trainer, not complete)[0]:
-            trainer.zero_grad()
-            if complete:
-                raise ValueError("Another replica failed during forward_backward")
+    except ValueError:
+        _any_rank(trainer, True)
+        raise
+    if _any_rank(trainer, False)[0]:
+        raise ValueError("Another replica rejected a microbatch")
 
 
 def _require_idle(trainer: Trainer, batches: Sequence[Microbatch]) -> None:
