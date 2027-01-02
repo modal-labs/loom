@@ -12,6 +12,7 @@ from loom.engine import Microbatch, _deterministic_training
 from loom.layers import Linear, LoRALinear
 from loom.layers.adapter_routing import AdapterRouting, use_adapter_routing
 from loom.layers.head import _HeadLoss, chunked_target_logprobs, finalize_logits
+from loom.optimizer import AdamW
 
 
 def test_fp32_head_keeps_precision_with_adapters_and_hooks() -> None:
@@ -93,7 +94,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
     batch = Microbatch(ids, loss_mask=ids % 3 != 0, adapter_slots=torch.tensor([0, 1]))
     expected = train_step(
         reference,
-        torch.optim.SGD(reference.parameters(), lr=0.1),
+        AdamW(reference.parameters(), lr=0.1),
         [batch],
         head_chunk_size=0,
     )
@@ -108,7 +109,7 @@ def test_sft_backpropagates_each_head_chunk_before_the_next_projection() -> None
     with model.lm_head.register_forward_hook(observe):
         actual = train_step(
             model,
-            torch.optim.SGD(model.parameters(), lr=0.1),
+            AdamW(model.parameters(), lr=0.1),
             [batch],
             head_chunk_size=4,
         )

@@ -73,7 +73,7 @@ def optimizer_state(
     return state
 
 
-def fresh_optimizer(optimizer: torch.optim.Optimizer) -> torch.optim.Optimizer:
+def fresh_optimizer[O: torch.optim.Optimizer](optimizer: O) -> O:
     """Copy the update policy without sharing live state or parameter groups."""
     from .adam import AdamW
     from .muon import MuonAdamW

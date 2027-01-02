@@ -28,11 +28,12 @@ if TYPE_CHECKING:
     from loom.models.gpt_oss.model import GptOss
     from loom.models.mistral5.checkpoint import Mistral5Config
     from loom.models.qwen3.model import Qwen3
+    from loom.optimizer import Optimizer
 
 
 def train_step(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: Optimizer,
     microbatches: Sequence[Microbatch],
     *,
     head_chunk_size: int | None = None,
@@ -52,7 +53,7 @@ def train_step(
     trainer.zero_grad()
     grads = {}
 
-    def capture(opt: torch.optim.Optimizer, *args: Any) -> None:
+    def capture(opt: Optimizer, *args: Any) -> None:
         for group in opt.param_groups:
             grads.update((p, p.grad) for p in group["params"] if p.grad is not None)
 

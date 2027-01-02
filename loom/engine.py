@@ -116,13 +116,22 @@ def _synchronize_local_gradients(
 
 @dataclass
 class StepMetrics:
+    """Results of one `Trainer.optim_step()` across all ranks.
+
+    - `grad_norm` combines the updated slots' gradient norms before clipping.
+    - `target_tokens` counts valid targets across all selected slots.
+    - `updated_slots` lists the slots that received an update.
+    - `skipped_slots` lists slots with nonfinite gradients. Slots with no
+      valid targets appear in neither list during supervised training.
+    - `expert_counts` reports top-k assignments before dispatch, one row
+      per balanced router and one column per expert. Otherwise it is `None`.
+    """
+
     grad_norm: float
     extra_metrics: dict[str, float] = field(default_factory=dict)
     skipped_slots: tuple[int, ...] = ()
     updated_slots: tuple[int, ...] = ()
-    # Global top-k assignments before EP dispatch, in balanced router order.
     expert_counts: Tensor | None = None
-    # Global valid targets for the selected slots, counted before normalization.
     target_tokens: int = 0
 
     @classmethod
@@ -398,8 +407,10 @@ class Microbatch:
     Image offsets refer to real tokens within a document. Include a None entry
     for every text-only document in a mixed batch.
 
-    Set sr_seed to replay backward stochastic rounding for LoRA or full
-    fine-tuning. Omit it to use a fresh random seed on each backward.
+    Set `sr_seed` to replay stochastic rounding, or omit it for a fresh
+    seed on each backward. For ZeRO-1, each active rank uses the seed from
+    its last `forward_backward()` call. Idle ranks use the seed from the
+    lowest-numbered rank with local gradients.
     """
 
     input_ids: Tensor

@@ -11,6 +11,7 @@ from loom.kernels.attention.fa4 import _window_size, fa4_attention
 from loom.kernels.attention.relative.attention import relative_attention
 from loom.layers.context import TokenLayout
 from loom.layers.lora_config import LoRAConfig
+from loom.optimizer import AdamW
 from loom.token_file import RaggedRows, file_microbatches
 from loom.train import ActivationCheckpointing, TrainingConfig
 
@@ -289,9 +290,7 @@ def test_packed_fa4_separates_chats_and_matches_frozen_head_gradients() -> None:
     losses = []
     for lm, batches in [(model, [pack]), (separate, baseline)]:
         trainable = [p for p in lm.parameters() if p.requires_grad]
-        result = train_step(
-            lm, torch.optim.SGD(trainable, lr=0.001), batches, head_chunk_size=64
-        )
+        result = train_step(lm, AdamW(trainable, lr=0.001), batches, head_chunk_size=64)
         assert result.target_tokens == sum(lengths) - len(lengths)
         losses.append(result.loss)
         step_grads = []

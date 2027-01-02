@@ -8,7 +8,7 @@ import torch.distributed.checkpoint as dcp
 from torch.distributed.tensor import DTensor
 
 from loom._sft import sft_step
-from loom._testing import build_test_gpt_oss, run_cpu_workers, train_step
+from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.block_scaled_tensor import BlockScaledTensor
 from loom.engine import Microbatch
 from loom.layers.linear import Linear
@@ -106,13 +106,23 @@ def test_unknown_optimizer_schema_is_rejected_without_stepping() -> None:
         assert not optimizer.state
 
 
+def _update(state: TrainingState, slot: int | None = None) -> None:
+    """Exercise checkpoint compatibility with both PyTorch and Loom AdamW."""
+    ids = torch.tensor([[1, 2, 3, 4]], device=next(state.model.parameters()).device)
+    slots = torch.full_like(ids, slot) if slot is not None else None
+    state.optimizer.zero_grad(set_to_none=True)
+    logits = state.model(ids, adapter_slots=slots)
+    torch.nn.functional.cross_entropy(logits[0, :-1].float(), ids[0, 1:]).backward()
+    state.optimizer.step()
+    state.step += 1
+
+
 @_single_process_dcp
 @pytest.mark.parametrize("lora_rank", [0, 2])
 def test_dcp_restores_weights_adamw_and_next_update(
     tmp_path: Path, lora_rank: int
 ) -> None:
     torch.manual_seed(88)
-    batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]), sr_seed=19)]
 
     def new_state(optimizer: type[torch.optim.AdamW | AdamW]) -> TrainingState:
         model = build_test_gpt_oss(lora_rank=lora_rank)
@@ -120,15 +130,14 @@ def test_dcp_restores_weights_adamw_and_next_update(
         return TrainingState(model, opt)
 
     original = new_state(torch.optim.AdamW)
-    train_step(original.model, original.optimizer, batch)
-    original.step += 1
+    _update(original)
     dcp.save({"train": original}, checkpoint_id=tmp_path)
     # LoRA checkpoints from before the switch to Loom AdamW must still resume.
     restored = new_state(AdamW if lora_rank else torch.optim.AdamW)
     dcp.load({"train": restored}, checkpoint_id=tmp_path)
     assert original.step == restored.step == 1
     for state in (original, restored):
-        train_step(state.model, state.optimizer, batch)
+        _update(state)
     torch.testing.assert_close(
         original.model.state_dict(), restored.model.state_dict(), rtol=0, atol=0
     )
@@ -208,15 +217,6 @@ def test_dcp_restores_lazy_adamw_slots(
         )
         return TrainingState(model, opt)
 
-    def update(state: TrainingState, slot: int) -> None:
-        batch = Microbatch(
-            torch.tensor([[1, 2, 3, 4]], device=device),
-            adapter_slots=torch.tensor([slot], device=device),
-            sr_seed=state.step,
-        )
-        train_step(state.model, state.optimizer, [batch])
-        state.step += 1
-
     def moments(state: TrainingState) -> dict:
         return {
             name: {k: v.clone() for k, v in state.optimizer.state[p].items()}
@@ -226,7 +226,7 @@ def test_dcp_restores_lazy_adamw_slots(
 
     original = new_state()
     for slot in active:
-        update(original, slot)
+        _update(original, slot)
     expected = moments(original)
     assert not any("extra_adapters.0." in name for name in expected)
     assert {int(v["step"]) for v in expected.values()} == ({1, 2} if active else set())
@@ -243,7 +243,7 @@ def test_dcp_restores_lazy_adamw_slots(
     torch.testing.assert_close(moments(restored), expected, rtol=0, atol=0)
     # The first update to the previously idle slot must start at step 1.
     for state in (original, restored):
-        update(state, 1)
+        _update(state, 1)
         assert {
             int(v["step"])
             for n, v in moments(state).items()
@@ -271,8 +271,7 @@ def test_dcp_restores_legacy_partial_adamw_into_fresh_target(tmp_path: Path) -> 
         )
 
     source = new_state()
-    batch = Microbatch(torch.tensor([[1, 2, 3]]), adapter_slots=torch.tensor([1]))
-    train_step(source.model, source.optimizer, [batch])
+    _update(source, slot=1)
     model, optimizer = get_state_dict(source.model, source.optimizer)
     dcp.save(
         {"train": {"model": model, "optimizer": optimizer, "step": 1}},
@@ -487,16 +486,14 @@ def _fsdp_resume(rank: int, root: Path) -> None:
 
         # The two ranks see identical examples, so the averaged gradient should
         # give the same update as a single copy of the unsharded model.
-        batch = [Microbatch(torch.tensor([[1, 2, 3, 4]]), sr_seed=19)]
         for job in (plain, original):
-            train_step(job.model, job.optimizer, batch)
-            job.step += 1
+            _update(job)
         dcp.save({"train": plain}, checkpoint_id=root / "trained")
         resumed = state(sharded=True)
         dcp.load({"train": resumed}, checkpoint_id=root / "trained")
         assert resumed.step == 1
         for job in (original, resumed):
-            train_step(job.model, job.optimizer, batch)
+            _update(job)
         for name, a in original.model.named_parameters():
             b = resumed.model.get_parameter(name)
             if name == "lm_head.weight":

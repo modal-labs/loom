@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Self
 
 import torch
 import torch.distributed as dist
@@ -409,13 +409,15 @@ class Trainer:
     def _from_prepared(
         cls,
         model: nn.Module,
-        optimizer: torch.optim.Optimizer | None,
+        optimizer: Optimizer | None,
         *,
         context_group: dist.ProcessGroup | None = None,
         head_chunk_size: int | None = 0,
         loss_reduction: LossReduction = LossReduction.RANK_MEAN,
     ) -> Self:
         """Attach to a model whose caller owns optimizer and parallelism setup."""
+        if optimizer is not None and not isinstance(optimizer, Optimizer):
+            raise TypeError("Trainer requires a Loom optimizer")
         if isinstance(model, nn.parallel.DistributedDataParallel):
             raise TypeError("Pass the model, not a DistributedDataParallel wrapper")
         trainer = cls(
@@ -424,8 +426,7 @@ class Trainer:
             loss_reduction=loss_reduction,
         )
         trainer.context_group = context_group
-        # A host runtime can also supply a plain PyTorch optimizer.
-        trainer._bind(cast(Optimizer | None, optimizer))
+        trainer._bind(optimizer)
         return trainer
 
     @property
@@ -674,23 +675,20 @@ class Trainer:
         weight_decay: float | None = None,
         max_grad_norm: float = 0.0,
     ) -> StepMetrics:
-        """Normalize and clip each selected slot independently, then clear only those gradients.
+        """Apply accumulated gradients and return `StepMetrics`.
 
         All ranks, including idle replicas, must request the same update.
-        For ZeRO-1 stochastic rounding, each active rank keeps the seed from
-        its last `forward_backward` call. Idle ranks use the seed from the
-        lowest-numbered rank with local gradients.
 
-        Supplied AdamW settings apply to this update only. Omitting slot selects
-        all adapters. The reported norm combines finite updates before clipping.
-        target_tokens counts valid targets across all ranks for the selected slots.
-        updated_slots excludes slots with no valid targets across all ranks.
-        Nonfinite slots are skipped and listed in the result. If every computed
-        norm is nonfinite, raise FloatingPointError without taking an Adam step.
-        With expert balancing enabled, expert_counts reports the global
-        assignment counts by router and expert before dispatch.
-        Rejected arguments leave gradients pending. Otherwise selected gradients
-        are cleared even on failure.
+        - Omit `slot` to update all adapters, or pass one slot or a sequence.
+        - Loom normalizes each slot independently. Set `max_grad_norm` above
+          zero to clip each slot separately.
+        - AdamW overrides apply only to this step.
+
+        Loom skips slots with nonfinite gradient norms. If every computed
+        norm is nonfinite, it raises `FloatingPointError` before updating.
+
+        Invalid arguments leave gradients pending. Otherwise, Loom clears
+        only the selected slots' gradients, even if the update fails.
         """
         from .adapters import scaled_factors
 
@@ -766,8 +764,7 @@ class Trainer:
                 metrics.expert_counts = counts
         finally:
             # A nonfinite norm can abort before step consumes the scale.
-            if isinstance(optimizer, Optimizer):
-                optimizer.gradient_multiplier = None
+            optimizer.gradient_multiplier = None
             for p, grad in held:
                 p.grad = grad
             for group, previous in zip(optimizer.param_groups, saved, strict=True):
@@ -933,9 +930,7 @@ def _reserve_peer_workspace(
         reserve(1 << (count - 1).bit_length())
 
 
-def _step_by_scale(
-    optimizer: torch.optim.Optimizer, scaled: dict[Tensor, float]
-) -> None:
+def _step_by_scale(optimizer: Optimizer, scaled: dict[Tensor, float]) -> None:
     """Move each scaled B factor at alpha / rank times the learning rate."""
     groups = optimizer.param_groups
     grads = {p: p.grad for g in groups for p in g["params"] if p.grad is not None}
@@ -1019,9 +1014,9 @@ def temporary_trainer(trainer: Trainer) -> Generator[Trainer]:
 
 
 @contextmanager
-def temporary_update(
-    model: nn.Module, optimizer: torch.optim.Optimizer
-) -> Generator[torch.optim.Optimizer]:
+def temporary_update[O: torch.optim.Optimizer](
+    model: nn.Module, optimizer: O
+) -> Generator[O]:
     """Run one warmup or trace step without changing weights, optimizer state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()

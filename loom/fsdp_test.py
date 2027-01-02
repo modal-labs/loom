@@ -21,6 +21,7 @@ from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss.model import GptOss
 from loom.models.gpt_oss.packed_test import make_packed
+from loom.optimizer import AdamW
 from loom.parallelism import ExpertParallel, Parallelism, expert_shards
 from loom.parameter_policy import configure_parameter_numerics
 from loom.train import temporary_update, training_optimizer
@@ -284,7 +285,7 @@ def _compare(rank: int, root: Path) -> None:
         # Avoid magnifying tiny reduction differences in the first AdamW updates.
         for group in optimizer.param_groups:
             group["eps"] = 1e-4
-        serial = torch.optim.AdamW(reference.parameters(), lr=0.001, eps=1e-4)
+        serial = AdamW(reference.parameters(), lr=0.001, eps=1e-4)
         # Two steps move per-expert factors off zero so shared expert gradients
         # are also nonzero when compared across EP, FSDP and CP.
         for _ in range(2):

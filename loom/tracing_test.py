@@ -17,7 +17,7 @@ def test_trace_contains_one_update_and_annotated_cpu_stacks(tmp_path: Path) -> N
     model = build_test_gpt_oss(
         lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)]
     )
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad])
+    _, optimizer = training_optimizer(model, torch.device("cpu"), 1e-3)
     batch = Microbatch(torch.tensor([[1, 3, 5]]))
     path = tmp_path / "traces" / "rank0.json.gz"
     capture_trace(
@@ -123,7 +123,7 @@ def test_phase_trace_brackets_microbatches_and_updates_once(
         device=device,
         lora_adapters=[LoRAConfig(2, train_mlp=False, train_unembed=False)],
     )
-    opt = torch.optim.AdamW(p for p in model.parameters() if p.requires_grad)
+    _, opt = training_optimizer(model, torch.device(device), 1e-3)
     ids = torch.tensor([[3, 5, 7, 0]], device=device)
     batches = [
         Microbatch(ids, ids.ne(0)),

@@ -21,6 +21,7 @@ from torch.profiler import ProfilerActivity, profile, supported_activities
 from .engine import Microbatch, context_token_counts
 
 if TYPE_CHECKING:
+    from .optimizer import Optimizer
     from .train import Trainer
 
 # Autograd can execute backward and checkpoint recomputation on worker threads.
@@ -474,7 +475,7 @@ def _export_ranges(source: Path, target: Path, labels: str) -> None:
 
 def capture_trace(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: Optimizer,
     batches: Sequence[Microbatch],
     *,
     path: str | Path,

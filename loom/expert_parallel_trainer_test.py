@@ -13,6 +13,7 @@ from loom.engine import Microbatch, PackedDocuments
 from loom.flops import FlopBatch
 from loom.kernels.attention._testing import reference_attention
 from loom.models.gpt_oss.model import GptOss
+from loom.optimizer import AdamW
 from loom.parallelism import Parallelism, expert_shards
 from loom.training_state import TrainingState
 
@@ -64,9 +65,7 @@ def _state(*, mesh: Parallelism | None, seed: int) -> TrainingState:
         mesh.configure_experts(model, tokens_per_rank=16)
     return TrainingState(
         model,
-        torch.optim.AdamW(
-            (p for p in model.parameters() if p.requires_grad), lr=0.003, eps=1e-4
-        ),
+        AdamW((p for p in model.parameters() if p.requires_grad), lr=0.003, eps=1e-4),
     )
 
 
@@ -126,6 +125,8 @@ def _train_resume(rank: int, root: str, world: int, context: int) -> None:
         cp = mesh.create_context_group()
         serial = _state(mesh=None, seed=417)
         local = _state(mesh=mesh, seed=417)
+        assert isinstance(serial.optimizer, AdamW)
+        assert isinstance(local.optimizer, AdamW)
         assert isinstance(local.model, GptOss) and isinstance(serial.model, GptOss)
         workload = FlopBatch(lengths=(5, 3, 6), lora=serial.model.lora_adapters[1])
         assert local.model.flop_count(workload) == serial.model.flop_count(workload)
@@ -154,6 +155,7 @@ def _train_resume(rank: int, root: str, world: int, context: int) -> None:
     try:
         cp = mesh.create_context_group()
         restored = _state(mesh=mesh, seed=590)
+        assert isinstance(restored.optimizer, AdamW)
         assert not restored.optimizer.state
         dcp.load({"train": restored}, checkpoint_id=path / "checkpoint")
         assert restored.step == 1
