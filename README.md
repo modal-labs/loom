@@ -231,7 +231,7 @@ We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 expert weights and MXFP8 ac
 | 2× GB200 | 32,768 | Eager | 67.1 / 75.6 | 35.14% | 50,893 | 51,549 |
 | 2× GB200 | 65,536 | Eager | 118.5 / 134.8 | 37.59% | 54,442 | 54,148 |
 
-Both modes used the same host and training state with graphs resident. We pinned each rank to four CPU cores local to its GPU. The 4,096-token rows include measurements from the start and end of each sweep. Peak HBM shows allocated / reserved memory per GPU.
+Both modes used the same host and training state with graphs resident. We pinned each rank to four CPU cores local to its GPU. Peak HBM shows allocated / reserved memory per GPU.
 
 ## Configuration
 
