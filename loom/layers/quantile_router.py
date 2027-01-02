@@ -30,6 +30,9 @@ class QuantileRouter(nn.Module):
     Loom's Trainer adjusts the selection bias once per successful training
     step. The gain interpolates toward a balanced assignment. No bias or
     histogram update affects the current batch's predictions.
+
+    See Kimi K3, §2.3.3 (Quantile Balancing).
+    https://arxiv.org/pdf/2607.24653#page=8
     """
 
     def __init__(
