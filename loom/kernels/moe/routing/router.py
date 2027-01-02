@@ -109,6 +109,10 @@ def _router_topk(
         tl.store(chosen + dest, p, valid)
 
 
+def _can_use_topk(x: Tensor, experts: int, k: int) -> bool:
+    return x.is_cuda and x.numel() > 0 and 1 <= k <= 16 and k <= experts <= 1024
+
+
 def _select_ids(
     values: Tensor,
     k: int,
@@ -116,6 +120,7 @@ def _select_ids(
     chosen: Tensor | None = None,
     bias_on_logits: bool = False,
 ) -> Tensor:
+    assert values.dtype == torch.float32 and values.is_contiguous()
     rows, experts = values.shape
     ids = values.new_empty((rows, k), dtype=torch.int64)
     _router_topk[(rows,)](
@@ -134,18 +139,10 @@ def _select_ids(
 
 
 def topk_ids(scores: Tensor, k: int) -> Tensor:
-    """Select expert IDs in CUDA topk's unsorted order from corrected scores."""
-    if not (
-        scores.is_cuda
-        and scores.ndim == 2
-        and scores.numel()
-        and scores.dtype == torch.float32
-        and scores.is_contiguous()
-        and 1 <= k <= 16
-        and k <= scores.size(1) <= 1024
-    ):
-        return scores.topk(k, sorted=False).indices
-    return _select_ids(scores, k)
+    """Select IDs in CUDA topk's unsorted order from contiguous FP32 scores."""
+    if scores.ndim == 2 and _can_use_topk(scores, scores.size(1), k):
+        return _select_ids(scores, k)
+    return scores.topk(k, sorted=False).indices
 
 
 @triton.jit
@@ -306,15 +303,12 @@ def sigmoid_topk(
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
         raise ValueError("Expected router input [T,H], weights [E,H] and bias [E]")
     if (
-        x.is_cuda
-        and x.numel()
+        _can_use_topk(x, weight.size(0), k)
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.is_contiguous()
         and not weight.requires_grad
         and bias.is_contiguous()
         and bias.dtype == torch.float32
-        and 1 <= k <= 16
-        and k <= weight.size(0) <= 1024
     ):
         chosen, ids = _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
         return SigmoidTopKResult(chosen, ids)
