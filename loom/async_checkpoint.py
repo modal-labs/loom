@@ -11,6 +11,7 @@ import torch.distributed as dist
 from torch import nn
 
 from .checkpoint import _finish_snapshot, _stage_snapshot
+from .optimizer import Optimizer
 
 
 def _persist(ready: torch.cuda.Event | None, write: Callable[[], None]) -> None:
@@ -70,7 +71,7 @@ class AdapterWriter:
         directory: str | Path,
         *,
         slot: int,
-        optimizer: torch.optim.Optimizer | None = None,
+        optimizer: Optimizer | None = None,
     ) -> AdapterSave:
         self.flush()
         device = next(self._model.parameters()).device

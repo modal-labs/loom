@@ -219,7 +219,7 @@ def _gradient_norm(grads: list[Tensor], device: torch.device) -> Tensor:
 
 def _reduce_and_clip(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: Optimizer,
     slots: list[list[nn.Parameter]],
     scales: dict[int, float],
     *,
@@ -230,12 +230,8 @@ def _reduce_and_clip(
     fsdp = isinstance(model, FSDPModule)
     sharded = expert_shards(model) if ep else set()
     replicas = _training_group(model)
-    full = (
-        optimizer
-        if isinstance(optimizer, Optimizer) and optimizer.shards is not None
-        else None
-    )
-    shards = (full.shards if full is not None else None) or {}
+    full = optimizer.shards is not None
+    shards = optimizer.shards or {}
     if replicas is not None:
         # A preconfigured 2D FSDP mesh already synchronized its replicas in
         # backward. A 1D submesh leaves that reduction to the optimizer step.
@@ -281,16 +277,16 @@ def _reduce_and_clip(
             grads.append(grad)
             if count:
                 owned.append(grad)
-        if full is not None:
+        if full:
             # Full fine-tuning has one slot. Apply normalization and clipping
             # to the FP32 gradient as Adam stages each bucket, so we avoid
             # rounding twice more or allocating another model-sized buffer.
-            full.gradient_multiplier = scale if scale != 1.0 else None
+            optimizer.gradient_multiplier = scale if scale != 1.0 else None
         elif grads and scale != 1.0:
             torch._foreach_mul_(grads, scale)
         if owned:
             norms[i] = _gradient_norm(owned, slots[i][0].device)
-            if full is not None and scale != 1.0:
+            if full and scale != 1.0:
                 norms[i].mul_(scale)
         elif group is not None and slots[i]:
             norms[i] = torch.zeros((), device=slots[i][0].device)
@@ -303,8 +299,8 @@ def _reduce_and_clip(
         norms = dict(zip(norms, squares.sqrt_().unbind(), strict=True))
     for i, grads in to_clip.items():
         factor = (max_grad_norm / (norms[i] + 1e-6)).clamp(max=1.0)
-        if full is not None:
-            full.gradient_multiplier = factor * scales[i]
+        if full:
+            optimizer.gradient_multiplier = factor * scales[i]
         else:
             torch._foreach_mul_(grads, factor)
     return norms

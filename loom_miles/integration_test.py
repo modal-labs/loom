@@ -21,6 +21,7 @@ from loom._testing import (
     small_gpt_oss_config,
 )
 from loom.kernels.attention._testing import reference_attention
+from loom.optimizer import AdamW, Optimizer
 from loom_miles import patch_miles
 from loom_miles.parallel import initialize_parallelism, parallelism
 
@@ -149,9 +150,7 @@ def _sft_step(rank: int, root: Path) -> None:
         assert targets.tolist() == [2 * int(m.sum()) for m in masks]
         gradients: dict[str, torch.Tensor] = {}
 
-        def capture(
-            optimizer: torch.optim.Optimizer, args: tuple, kwargs: dict
-        ) -> None:
+        def capture(optimizer: Optimizer, args: tuple, kwargs: dict) -> None:
             for name, p in model.named_parameters():
                 if p.grad is not None:
                     gradients[name] = p.grad.detach().clone()
@@ -175,9 +174,7 @@ def _sft_step(rank: int, root: Path) -> None:
         loss = log["values"][1]
         dist.all_reduce(loss)
         torch.testing.assert_close(loss / count, expected)
-        serial_optimizer = torch.optim.AdamW(
-            p for p in ref.parameters() if p.requires_grad
-        )
+        serial_optimizer = AdamW(p for p in ref.parameters() if p.requires_grad)
         norms = [
             torch.nn.utils.clip_grad_norm_(params, config.backend.clip_grad).item()
             for params in parameters_by_slot(ref, serial_optimizer)

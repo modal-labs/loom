@@ -125,8 +125,6 @@ def _train_resume(rank: int, root: str, world: int, context: int) -> None:
         cp = mesh.create_context_group()
         serial = _state(mesh=None, seed=417)
         local = _state(mesh=mesh, seed=417)
-        assert isinstance(serial.optimizer, AdamW)
-        assert isinstance(local.optimizer, AdamW)
         assert isinstance(local.model, GptOss) and isinstance(serial.model, GptOss)
         workload = FlopBatch(lengths=(5, 3, 6), lora=serial.model.lora_adapters[1])
         assert local.model.flop_count(workload) == serial.model.flop_count(workload)
@@ -155,7 +153,6 @@ def _train_resume(rank: int, root: str, world: int, context: int) -> None:
     try:
         cp = mesh.create_context_group()
         restored = _state(mesh=mesh, seed=590)
-        assert isinstance(restored.optimizer, AdamW)
         assert not restored.optimizer.state
         dcp.load({"train": restored}, checkpoint_id=path / "checkpoint")
         assert restored.step == 1

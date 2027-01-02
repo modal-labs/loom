@@ -21,7 +21,7 @@ from loom.layers import LoRALinear
 from loom.layers.lora_config import LoRAConfig
 from loom.models.gpt_oss.model import GptOss
 from loom.models.gpt_oss.packed_test import make_packed
-from loom.optimizer import AdamW
+from loom.optimizer import AdamW, Optimizer
 from loom.parallelism import ExpertParallel, Parallelism, expert_shards
 from loom.parameter_policy import configure_parameter_numerics
 from loom.train import temporary_update, training_optimizer
@@ -146,7 +146,7 @@ def _batches(replica: int) -> list[Microbatch]:
 
 def _check_expert_resume(
     model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: Optimizer,
     mesh: Parallelism,
     root: Path,
 ) -> None:

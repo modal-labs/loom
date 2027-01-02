@@ -1014,9 +1014,7 @@ def temporary_trainer(trainer: Trainer) -> Generator[Trainer]:
 
 
 @contextmanager
-def temporary_update[O: torch.optim.Optimizer](
-    model: nn.Module, optimizer: O
-) -> Generator[O]:
+def temporary_update(model: nn.Module, optimizer: Optimizer) -> Generator[Optimizer]:
     """Run one warmup or trace step without changing weights, optimizer state or RNG."""
     params = [
         p.detach().to_local() if isinstance(p, DTensor) else p.detach()
@@ -1029,8 +1027,7 @@ def temporary_update[O: torch.optim.Optimizer](
     from .optimizer.sharding import refresh_weights
 
     scratch = fresh_optimizer(optimizer)
-    if isinstance(scratch, Optimizer):
-        scratch.discard_after_step = True
+    scratch.discard_after_step = True
     if optimizer.state:
         scratch.load_state_dict(deepcopy(optimizer.state_dict()))
     device = params[0].device

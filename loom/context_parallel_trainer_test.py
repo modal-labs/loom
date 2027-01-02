@@ -168,8 +168,6 @@ def _compare_updates(rank: int, directory: Path) -> None:
         runner = as_replicas(deepcopy(serial))
         state = training_state(runner)
         reference = training_state(serial)
-        assert isinstance(state.optimizer, AdamW)
-        assert isinstance(reference.optimizer, AdamW)
         with pytest.raises(ValueError, match="requires a training group"):
             train_step(
                 serial,
@@ -223,7 +221,6 @@ def _compare_updates(rank: int, directory: Path) -> None:
             elif step == 1:
                 fresh = as_replicas(new_model())
                 restored = training_state(fresh)
-                assert isinstance(restored.optimizer, AdamW)
                 dcp.load({"train": restored}, checkpoint_id=checkpoint)
                 assert restored.step == 1
                 replay = local_step(fresh, restored.optimizer, local)

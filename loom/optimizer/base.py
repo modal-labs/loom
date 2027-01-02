@@ -73,14 +73,12 @@ def optimizer_state(
     return state
 
 
-def fresh_optimizer[O: torch.optim.Optimizer](optimizer: O) -> O:
+def fresh_optimizer(optimizer: Optimizer) -> Optimizer:
     """Copy the update policy without sharing live state or parameter groups."""
     from .adam import AdamW
     from .muon import MuonAdamW
 
     groups = [dict(group) for group in optimizer.param_groups]
-    if isinstance(optimizer, torch.optim.AdamW):
-        return type(optimizer)(groups)
     if not isinstance(optimizer, (AdamW, MuonAdamW)):
         raise TypeError(f"Cannot clone {type(optimizer).__qualname__}")
     fresh = type(optimizer)(groups)

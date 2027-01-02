@@ -19,12 +19,12 @@ from .base import Optimizer, optimizer_state
 from .sharding import OptimizerShard
 
 
-def validate_checkpoint_optimizer(optimizer: torch.optim.Optimizer) -> None:
+def validate_checkpoint_optimizer(optimizer: Optimizer) -> None:
     # Subclasses can add per-parameter state that our checkpoint templates lack.
-    if type(optimizer) not in (torch.optim.AdamW, AdamW):
+    if type(optimizer) is not AdamW:
         raise TypeError(
-            "Checkpointing requires torch.optim.AdamW or loom.optimizer.AdamW, "
-            f"got {type(optimizer).__qualname__}"
+            "Checkpointing requires loom.optimizer.AdamW, "
+            f"got {type(optimizer).__module__}.{type(optimizer).__qualname__}"
         )
 
 

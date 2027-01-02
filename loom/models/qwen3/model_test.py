@@ -17,6 +17,7 @@ from loom.layers.lora_config import LoRAConfig
 from loom.models import build_model
 from loom.models._testing import write_snapshot
 from loom.numerics import DType
+from loom.optimizer import AdamW
 from loom.train import ActivationCheckpointing, TrainingConfig
 
 from .loader import load_pretrained
@@ -158,7 +159,7 @@ def test_packed_adapters_replay_independent_documents(tmp_path: Path) -> None:
     )
     assert model.lm_head.weight is model.backbone.embed_tokens.weight
     assert len(model.lora_targets) == 7 * config.num_hidden_layers + 1
-    optimizer = torch.optim.AdamW(model.parameters())
+    optimizer = AdamW(model.parameters())
     AdapterSlot(model, 0).initialize(LoRAConfig(3), optimizer, seed=1)
     AdapterSlot(model, 1).initialize(LoRAConfig(2, train_attn=False), optimizer, seed=2)
     for name, param in model.named_parameters():
