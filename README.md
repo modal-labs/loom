@@ -317,8 +317,6 @@ Loom supports pretraining with the same parallelism options and kernels as full 
 
 ```bash
 uv run python -m examples.pretrain
-
-# Two GPUs on the same NVLink domain
 uv run torchrun --standalone --nproc-per-node=2 -m examples.pretrain --ep 2
 ```
 
