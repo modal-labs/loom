@@ -289,7 +289,7 @@ def test_checkpoint_round_trip_preserves_packed_storage_and_rotary_buffers(
 def test_native_projection_matches_quantized_forward_and_adjoint(
     activation_format: DType,
 ) -> None:
-    from quack.blockscaled.quantize import to_mxfp4
+    from quack.blockscaled import quantize_tensor
 
     from loom.kernels.rounding import RoundingKey
 
@@ -311,7 +311,7 @@ def test_native_projection_matches_quantized_forward_and_adjoint(
     (dx,) = torch.autograd.grad(y, x, dy)
 
     if activation_format == DType.MXFP4:
-        codes, sf = to_mxfp4(x.detach())
+        codes, sf = quantize_tensor(x.detach(), "mxfp4", scaling_mode="floor")
         quant_x = BlockScaledTensor(
             codes.reshape(1, len(x), k // 32, 16),
             sf.view(torch.uint8).unsqueeze(0),

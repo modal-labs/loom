@@ -56,7 +56,7 @@ class _GroupedLinear(Function):
             from .quack import bf16_residual
 
             return bf16_residual(
-                x, weights.mT, residual, cu_seqlens_m=F.pad(ends, (1, 0)), tuned=False
+                x, weights.mT, c=residual, cu_seqlens_m=F.pad(ends, (1, 0)), tuned=False
             )["D"]
         return grouped_mm(x, weights.mT, ends)
 

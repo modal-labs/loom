@@ -17,7 +17,7 @@ dependencies = [
     "numpy>=1.26",
     "safetensors>=0.4.3",
     "modal>=1.7,<2",
-    "quack-kernels[cu13] @ https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz ; sys_platform == 'linux'",
+    "quack-kernels[cu13] @ https://github.com/Dao-AILab/quack/archive/cb1d6c8d6567c9e78db3336f75ab6844928a2424.tar.gz ; sys_platform == 'linux'",
     "nvidia-cutlass-dsl[cu13]==4.9.0; sys_platform == 'linux'",
     "nvidia-cudnn-frontend==1.35.1; sys_platform == 'linux'",
     "flashtopk==0.1.1; sys_platform == 'linux'",

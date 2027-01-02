@@ -12,6 +12,7 @@ from quack.epilogue.math import F2
 
 if TYPE_CHECKING:
     from quack.blockscaled.operand import BlockScaledOperand
+    from quack.gemm_config import GemmConfig
     from torch import Tensor, dtype
 
     # Only an output block format requests a BlockScaledOperand from QuACK.
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
         A_idx: Tensor | None = None,
         out_dtype: dtype | None = None,
         out: Tensor | None = None,
+        config: GemmConfig | None = None,
         tuned: bool,
     ) -> Tensor: ...
 else:

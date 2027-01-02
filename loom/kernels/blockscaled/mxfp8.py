@@ -8,6 +8,7 @@ import cutlass as c
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
+from quack.blockscaled.convert import mul_bf16x2
 from torch import Tensor
 
 from ..rounding import RoundingKey, RoundingStream
@@ -54,7 +55,7 @@ def store_mxfp8(
         # before the stochastic FP32-to-E4M3 conversion.
         scaled = cute.make_rmem_tensor(8, Int32)
         for j in c.range_constexpr(8):
-            scaled[j] = packed_op("mul.rn.bf16x2 $0,$1,$2;", values[j], inverse[j])
+            scaled[j] = mul_bf16x2(values[j], inverse[j])
         x = cute.make_rmem_tensor(16, Float32)
         x.store(cute.recast_tensor(scaled, c.BFloat16).load().to(Float32))
         codes = round_to_fp8_sr(x, seed, logical_offset)

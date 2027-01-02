@@ -7,15 +7,14 @@ import cutlass.cute as cute
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64
+from quack.rounding import convert_f32_frag
 from torch import Tensor
 
 from ..rounding import RoundingDraws
 from .common import (
     approx_tanh,
-    decode_pair,
     dispatch,
     divide,
-    encode_pair,
     loadvec,
     packed_max,
     reduce_max,
@@ -48,19 +47,20 @@ def _nvfp4_scale_candidate(
     sf = c.Float8E4M3FN(cute.arch.fmin(scale, 448.0))
     s = Float32(sf)
     inv = cute.arch.fmin(divide(Float32(1.0), s * decoder), 3.4028234663852886e38)
-    q = cute.make_rmem_tensor(8, c.Uint8)
+    scaled = cute.make_rmem_tensor(16, Float32)
+    scaled.store(x.load() * inv)
+    codes = convert_f32_frag(scaled, c.Float4E2M1FN)
+    decoded = codes.load().to(Float32)
     err = cute.make_rmem_tensor(8, Float32)
     for j in c.range_constexpr(8):
-        pair = encode_pair(x[j * 2] * inv, x[j * 2 + 1] * inv)
-        q[j] = c.Uint8(pair)
-        a = (decode_pair(pair, False) * s) * outer
-        b = (decode_pair(pair, True) * s) * outer
+        a = (decoded[j * 2] * s) * outer
+        b = (decoded[j * 2 + 1] * s) * outer
         err[j] = cute.math.absf(subrn(a, x[j * 2])) + cute.math.absf(
             subrn(b, x[j * 2 + 1])
         )
     l0 = (err[0] + err[1]) + (err[2] + err[3])
     l1 = (err[4] + err[5]) + (err[6] + err[7])
-    return q, sf, l0 + l1
+    return cute.recast_tensor(codes, c.Uint8), sf, l0 + l1
 
 
 @cute.jit

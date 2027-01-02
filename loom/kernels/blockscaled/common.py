@@ -57,27 +57,6 @@ def subrn(x: Float32, y: Float32) -> Float32:
     return _ptx(Float32, "sub.rn.f32 $0,$1,$2;", "=f,f,f", x, y)
 
 
-def encode_pair(x: Float32, y: Float32) -> Int32:
-    return _ptx(
-        Int32,
-        "{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b,$2,$1; cvt.u32.u8 $0,b; }",
-        "=r,f,f",
-        x,
-        y,
-    )
-
-
-def decode_pair(q: Int32, high: bool) -> Float32:
-    target = "h1" if high else "h0"
-    return _ptx(
-        Float32,
-        "{ .reg .b8 b; .reg .b32 d; .reg .b16 h0,h1; cvt.u8.u32 b,$1;"
-        " cvt.rn.f16x2.e2m1x2 d,b; mov.b32 {h0,h1},d; cvt.f32.f16 $0," + target + "; }",
-        "=f,r",
-        q,
-    )
-
-
 @cute.jit
 def view(p: cute.Pointer, offset: Int64, n: c.Constexpr) -> cute.Tensor:
     return cute.make_tensor(p + offset, cute.make_layout(n))
