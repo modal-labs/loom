@@ -313,7 +313,7 @@ SFT traces a separate replay per rank. Open `traces/rank-0000.json.gz` in [Perfe
 
 ### Pretraining
 
-[Pretrain a small MoE from scratch](examples/pretrain.py) with Qwen3 attention, two active experts out of eight per layer, and Muon. The example runs three steps on a counting sequence by default. The first command works on CPU or a supported GPU. The second uses two GPUs with peer access.
+[Pretrain a small MoE from scratch](examples/pretrain.py) with Qwen3 attention, two active experts out of eight per layer, and Muon. The example runs three steps on a counting sequence by default. The first command uses one GPU. The second uses two GPUs with peer access.
 
 ```bash
 uv run python -m examples.pretrain

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import os
 from collections.abc import Iterator
-from contextlib import nullcontext
 from pathlib import Path
 
 from loom import Microbatch, Parallelism, Trainer, TrainingConfig
@@ -18,7 +17,6 @@ from torch import Tensor, nn
 from transformers import Qwen3Config
 
 from loom.flops import FlopBatch, FlopCount
-from loom.hardware import training_gpu_family
 from loom.layers import QuantileRouter
 from loom.models.moe import ExpertBank, RoutedModel
 from loom.models.qwen3.model import Qwen3
@@ -75,7 +73,7 @@ class TinyMoE(RoutedModel, Qwen3):
                 )
 
     def configure_training(self, config: TrainingConfig) -> None:
-        self._configure_experts(config, lazy_cpu=True)
+        self._configure_experts(config)
 
     def flop_count(self, batch: FlopBatch) -> FlopCount:
         # The active experts together have the original MLP width.
@@ -99,7 +97,7 @@ def token_batches(
         yield Microbatch(ids[None, :-1], target_ids=ids[None, 1:], sr_seed=step)
 
 
-def main(argv: list[str] | None = None) -> None:
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--data", type=Path, help="raw uint32 token IDs (default: counting sequence)"
@@ -112,16 +110,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--ep", type=int, default=1, help="expert parallelism across NVLink peers"
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
     world = int(os.environ.get("WORLD_SIZE", 1))
     length = args.context_length
     if args.steps < 1 or length < 2 or args.vocab_size < 2:
         parser.error(
             "expected steps >= 1, context length >= 2 and vocabulary size >= 2"
         )
-    use_cuda = training_gpu_family(0) is not None
-    if args.ep > 1 and not use_cuda:
-        parser.error("expert parallelism requires supported GPUs")
 
     size = args.steps * world * length + 1
     if args.data is None:
@@ -141,8 +136,7 @@ def main(argv: list[str] | None = None) -> None:
         optimizer=MuonAdamWConfig(),
         moe_cuda_graph_max_tokens=0,
     )
-    runtime = training_device() if use_cuda else nullcontext(torch.device("cpu"))
-    with runtime as device:
+    with training_device() as device:
         torch.manual_seed(42)
         model = TinyMoE(args.vocab_size, length, device)
         with Trainer(model, config, lr=0.002) as trainer:
