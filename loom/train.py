@@ -6,7 +6,7 @@ import atexit
 import math
 import os
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -39,6 +39,7 @@ from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
+from .layers.quantile_router import QuantileRouter, RouterBalance
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .optimizer import AdamWConfig, Optimizer, OptimizerConfig
@@ -430,6 +431,17 @@ class Trainer:
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
         )
+        # Only full training owns the shared routing bias. A LoRA step
+        # must never change expert selection for another adapter.
+        self._balance = None
+        if optimizer is not None and optimizer.shards is not None:
+            routers = [
+                m
+                for m in self.model.modules()
+                if isinstance(m, QuantileRouter) and m.weight.requires_grad
+            ]
+            if routers:
+                self._balance = RouterBalance(routers)
         self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),
@@ -554,9 +566,19 @@ class Trainer:
         self, microbatch: Microbatch, fn: ChunkLossFn | None, *, backward: bool
     ) -> MicrobatchResult:
         with self._execution(microbatch, backward=backward) as batch:
-            loss, scores, metrics = microbatch_loss(
-                self.model, batch, self.head_chunk_size, fn
-            )
+            # Count real inputs, including masked prompts, exactly once.
+            # Checkpoint replay during backward must not record a second visit.
+            collect = nullcontext()
+            if backward and self._balance is not None:
+                docs = batch["layout"].documents
+                mask = None
+                if docs.real_lengths != docs.physical_lengths:
+                    mask = batch["row_indices"].flatten() >= 0
+                collect = self._balance.collect(mask)
+            with collect:
+                loss, scores, metrics = microbatch_loss(
+                    self.model, batch, self.head_chunk_size, fn
+                )
             if backward:
                 loss.backward()
         return restore_result(
@@ -580,11 +602,13 @@ class Trainer:
             self.optimizer.zero_grad(set_to_none=True)
             self._counts.zero_()
             self._native_slots.clear()
-            return
-        for i in self._select(slot):
-            for p in self._params[i]:
-                p.grad = None
-            self._reset_counts(i)
+        else:
+            for i in self._select(slot):
+                for p in self._params[i]:
+                    p.grad = None
+                self._reset_counts(i)
+        if self._balance is not None:
+            self._balance.clear()
 
     def _reset_counts(self, slot: int) -> None:
         self._counts[slot] = 0
@@ -655,6 +679,8 @@ class Trainer:
         updated_slots excludes slots with no valid targets across all ranks.
         Nonfinite slots are skipped and listed in the result. If every computed
         norm is nonfinite, raise FloatingPointError without taking an Adam step.
+        For trainable quantile routers, expert_counts reports the global
+        assignment counts by router and expert before dispatch.
         Rejected arguments leave gradients pending. Otherwise selected gradients
         are cleared even on failure.
         """
@@ -723,7 +749,11 @@ class Trainer:
             if active and scaled:
                 _step_by_scale(optimizer, scaled)
             elif active:
+                update = self._balance.prepare(self._group) if self._balance else None
                 optimizer.step()
+                if update is not None:
+                    update.apply()
+                    metrics.expert_counts = update.counts
         finally:
             # A nonfinite norm can abort before step consumes the scale.
             optimizer.gradient_multiplier = None
