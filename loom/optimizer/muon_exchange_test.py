@@ -24,7 +24,7 @@ class _Model(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         # Five matrices on four ranks, then columns split into [2, 2, 1, 0].
-        self.dense = nn.ModuleList(nn.Linear(5, n, bias=False) for n in [7] * 5 + [3])
+        self.dense = nn.ModuleList(nn.Linear(5, n, bias=False) for n in [7] * 5 + [2])
         # With two replicas, the first banks split between a gate and its up
         # row. The last bank splits evenly into complete pairs.
         self.banks = nn.ModuleList(
@@ -96,12 +96,15 @@ def _worker(rank: int, store: str) -> None:
 
             # Orthogonalize each logical projection once. Dispatch and return
             # each active BF16 element exactly once, including uneven splits.
-            batches = [call.args[0] for call in polar.call_args_list]
-            assert sum(len(x) for x in batches if x.shape[1:] == (7, 5)) in (1, 2)
-            matrices = sum(len(x) for x in batches)
+            shapes = [m.shape for call in polar.call_args_list for m in call.args[0]]
+            # Five 7×5 matrices leave the next 2×5 matrix to rank 1.
+            # Skip one gradient on step 1 and ownership wraps to rank 0.
+            next_owner = 0 if step == 1 else 1
+            assert shapes.count((7, 5)) == 1 + int(rank < next_owner)
+            assert shapes.count((2, 5)) == int(rank == next_owner)
             packets = [call.args[1] for call in exchange.call_args_list]
             assert all(x.dtype == torch.bfloat16 for x in packets)
-            counts = torch.tensor([matrices, sum(x.numel() for x in packets)])
+            counts = torch.tensor([len(shapes), sum(x.numel() for x in packets)])
             dist.all_reduce(counts)
             dense = sum(p.grad is not None for p in reference.dense.parameters())
             weights = sum(q.numel() for _, q in pairs if q.grad is not None)

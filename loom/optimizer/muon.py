@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterator
 from itertools import batched
+from typing import TypeGuard
 
 import torch
 import torch.distributed as dist
@@ -146,7 +147,9 @@ def _hybrid_direction(x: Tensor, owner: DTensor, gate_up: bool) -> Tensor:
     return update.redistribute(placements=owner.placements).to_local()
 
 
-def _even_rows(p: Tensor, shards: dict[Tensor, OptimizerShard] | None) -> bool:
+def _even_rows(
+    p: Tensor, shards: dict[Tensor, OptimizerShard] | None
+) -> TypeGuard[DTensor]:
     return (
         isinstance(p, DTensor)
         and p.ndim == 2
@@ -163,7 +166,7 @@ def muon_buckets(
     groups = {}
     other = []
     for p in params:
-        if isinstance(p, DTensor) and _even_rows(p, shards):
+        if _even_rows(p, shards):
             groups.setdefault((p.device_mesh, p.shape, p.dtype), []).append(p)
         else:
             other.append(p)
@@ -191,9 +194,13 @@ def _exchange(
     a complete matrix participates in both exchanges.
     """
     world = group.size()
-    lengths = [
-        Shard.local_shard_size_and_offset(size, world, i)[0] for i in range(world)
-    ]
+    even = size % world == 0
+    if even:
+        lengths = [size // world] * world
+    else:
+        lengths = [
+            Shard.local_shard_size_and_offset(size, world, i)[0] for i in range(world)
+        ]
     # Gate/up rows alternate. Split before routing when every shard holds
     # complete pairs. If a pair straddles ranks, split on the expert owner.
     separate = gate_up and (axis == 2 or all(n % 2 == 0 for n in lengths))
@@ -203,19 +210,19 @@ def _exchange(
             lengths = [n // 2 for n in lengths]
 
     count, rows, cols = x.shape
-    per_rank, extra = divmod(count, world)
-    counts = [per_rank + int((i - start) % world < extra) for i in range(world)]
-    owned = counts[group.rank()]
+    owned, extra = divmod(count, world)
     other = cols if axis == 1 else rows
     # Omit split lists when every peer sends the same number of elements.
     send = recv = None
-    if extra or size % world:
+    if extra or not even:
+        counts = [owned + int((i - start) % world < extra) for i in range(world)]
+        owned = counts[group.rank()]
         send = [n * rows * cols for n in counts]
         recv = [owned * n * other for n in lengths]
     parts = x.new_empty(owned * sum(lengths) * other)
     dist.all_to_all_single(parts, x.view(-1), recv, send, group)
     if owned:
-        if size % world == 0:
+        if even:
             # Source rank becomes the outer part of the split matrix axis.
             chunks = parts.view(world, owned, rows, cols).movedim(0, axis)
             whole = chunks.flatten(axis, axis + 1)
@@ -282,10 +289,10 @@ class MuonAdamW(Optimizer):
             return buckets(params, self.shards, limit=1 << 30)
         return muon_buckets(params, self.shards)
 
-    def _directions(
+    def _orthogonalize_bucket(
         self, params: list[Tensor], xs: list[Tensor], gate_up: bool
-    ) -> list[Tensor]:
-        """Batch matching matrix shards across layers within this optimizer bucket."""
+    ) -> None:
+        """Orthogonalize the list of Nesterov directions in place, batching across layers."""
         groups = {}
         for i, p in enumerate(params):
             shard = self.shards.get(p) if self.shards else None
@@ -327,7 +334,6 @@ class MuonAdamW(Optimizer):
             )
             for i, update in zip(indices, y.view_as(x).unbind(layer_axis), strict=True):
                 xs[i] = update
-        return xs
 
     def _step_group(
         self,
@@ -348,8 +354,10 @@ class MuonAdamW(Optimizer):
         gate_up = group["muon"] == "gate_up"
         lr, weight_decay = group["lr"], group["weight_decay"]
         torch._foreach_lerp_(momenta, grads, 1 - 0.95)
-        xs = [g.lerp(m, 0.95).bfloat16() for g, m in zip(grads, momenta, strict=True)]
-        updates = self._directions(params, xs, gate_up)
+        updates = [
+            g.lerp(m, 0.95).bfloat16() for g, m in zip(grads, momenta, strict=True)
+        ]
+        self._orthogonalize_bucket(params, updates, gate_up)
         first = params[0]
         if _even_rows(first, self.shards):
             scale = 0.2 * math.sqrt(max(first.shape))
