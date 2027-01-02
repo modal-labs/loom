@@ -68,6 +68,27 @@ def test_compiled_bins_at_boundaries() -> None:
         )
 
 
+@pytest.mark.gpu
+def test_compiled_estimate_matches_eager() -> None:
+    torch.manual_seed(42)
+    bias = torch.randn(4, 37, device="cuda")
+    k = torch.arange(2, 6, device="cuda")
+    total = torch.randint(
+        64, (*bias.shape, expert_balance._BINS + 1), device="cuda", dtype=torch.int32
+    )
+    # Give each router 37,000 tokens with equal assignment counts per expert.
+    total[..., -2] = 37_000 - total[..., :-2].sum(-1)
+    total[..., -1] = 1000 * k[:, None]
+    total[-1].zero_()
+    args = total, bias, k, k.float() / bias.size(1), 0.5
+    torch.testing.assert_close(
+        expert_balance._compiled_estimate(*args),
+        expert_balance._estimate(*args),
+        atol=0,
+        rtol=0,
+    )
+
+
 @torch.no_grad()
 @pytest.mark.parametrize(
     "config", [_QB, ExpertBalanceConfig.quantile_balancing(gain=0.5)]

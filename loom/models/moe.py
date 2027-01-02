@@ -6,13 +6,13 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import replace
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, override
 
 import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
-from loom.expert_balance import balanceable_routers, expert_observer
+from loom.expert_balance import BalanceableRouter, balanceable_routers, expert_observer
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
@@ -98,7 +98,7 @@ class GatedMLP(nn.Module):
         )
 
 
-class SigmoidRouter(nn.Module):
+class SigmoidRouter(nn.Module, BalanceableRouter):
     """Select experts with a correction bias, then normalize the unbiased scores."""
 
     def __init__(
@@ -126,10 +126,12 @@ class SigmoidRouter(nn.Module):
         self.scale = scale
 
     @property
+    @override
     def balance_is_trainable(self) -> bool:
         return self.weight.requires_grad
 
     @property
+    @override
     def balance_selection_bias(self) -> nn.Parameter:
         return self.e_score_correction_bias
 

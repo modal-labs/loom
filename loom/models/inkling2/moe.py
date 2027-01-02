@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.expert_balance import expert_observer
+from loom.expert_balance import BalanceableRouter, expert_observer
 from loom.kernels.autograd import Function, FunctionCtx
 from loom.kernels.moe.routing.router import biased_topk
 from loom.layers.moe_config import MoEActivation
@@ -44,7 +44,7 @@ class _RouterProjection(Function):
         return (grad @ weight.float()).to(weight.dtype), None
 
 
-class _Gate(nn.Module):
+class _Gate(nn.Module, BalanceableRouter):
     def __init__(self, config: Inkling2Config) -> None:
         super().__init__()
         self.top_k = config.num_experts_per_tok
@@ -59,10 +59,12 @@ class _Gate(nn.Module):
         )
 
     @property
+    @override
     def balance_is_trainable(self) -> bool:
         return self.weight.requires_grad
 
     @property
+    @override
     def balance_selection_bias(self) -> nn.Parameter:
         return self.bias
 

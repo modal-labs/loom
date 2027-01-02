@@ -49,9 +49,7 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     # Expert balancing reads and updates the whole bias between forwards,
     # when FSDP has already resharded the projection weights.
     local.update(
-        r.balance_selection_bias
-        for r in balanceable_routers(model)
-        if r.balance_is_trainable
+        r.balance_selection_bias for r in balanceable_routers(model, is_trainable=True)
     )
     # The root group would keep the full head alongside its shard throughout
     # the decoder. Replicate frozen weights to avoid both all-gathers.

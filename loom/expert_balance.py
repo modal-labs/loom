@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -34,8 +34,15 @@ class BalanceableRouter(Protocol):
     def balance_selection_bias(self) -> nn.Parameter: ...
 
 
-def balanceable_routers(model: nn.Module) -> Iterator[BalanceableRouter]:
-    return (m for m in model.modules() if isinstance(m, BalanceableRouter))
+def balanceable_routers(
+    model: nn.Module, *, is_trainable: bool | None = None
+) -> list[BalanceableRouter]:
+    return [
+        m
+        for m in model.modules()
+        if isinstance(m, BalanceableRouter)
+        and (is_trainable is None or m.balance_is_trainable == is_trainable)
+    ]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -107,6 +114,36 @@ _compiled_bins = torch.compile(
 )
 
 
+def _estimate(
+    total: Tensor, bias: Tensor, k: Tensor, quantile: Tensor, gain: float
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    hist, counts = total[..., :-1], total[..., -1].contiguous()
+    cdf = hist.cumsum(-1, dtype=torch.int32)
+    # Every real input contributes one histogram entry to every expert.
+    tokens = cdf[:, 0, -1]
+    valid = (cdf[:, :, -1] == tokens[:, None]).all()
+    valid = valid & (counts.sum(-1) == tokens * k).all()
+
+    # Interpolate within the bin containing the k/E quantile. Exclude the
+    # final boundary to keep the gather in bounds even for invalid totals.
+    target = (tokens * quantile)[:, None, None]
+    index = (cdf[..., :-1] < target).sum(-1, keepdim=True)
+    count = hist.gather(-1, index)
+    before = cdf.gather(-1, index) - count
+    fraction = (target - before) / count.clamp_min(1)
+    low, width = _range(bias)
+    estimate = low + width * (index + fraction).squeeze(-1)
+    return valid, counts, estimate, (tokens > 0).float()[:, None] * gain
+
+
+_compiled_estimate = torch.compile(
+    _estimate,
+    fullgraph=True,
+    dynamic=True,
+    options={"emulate_precision_casts": True, "eager_numerics.division_rounding": True},
+)
+
+
 class ExpertBalance:
     """Pool pre-dispatch assignments over all token owners at the step boundary."""
 
@@ -123,8 +160,7 @@ class ExpertBalance:
             raise ValueError(
                 "Expert balancing cannot update shared biases during LoRA training"
             )
-        routers = [r for r in balanceable_routers(model) if r.balance_is_trainable]
-        return cls(routers, config)
+        return cls(balanceable_routers(model, is_trainable=True), config)
 
     def __init__(
         self, routers: Sequence[BalanceableRouter], config: ExpertBalanceConfig
@@ -144,6 +180,8 @@ class ExpertBalance:
         self._index = {r: i for i, r in enumerate(routers)}
         device = routers[0].balance_selection_bias.device
         self._k = torch.tensor([r.top_k for r in routers], device=device)
+        # Compute once in eager mode to preserve FP32 division by the expert count.
+        self._quantile = self._k.float() / experts
         self._gain = config.gain
         # One collective covers every layer. Each expert's last bin holds
         # its assignment count, the rest form its threshold histogram.
@@ -196,37 +234,23 @@ class ExpertBalance:
     def clear(self) -> None:
         self._total.zero_()
 
-    def _estimate(self) -> tuple[Tensor, Tensor]:
-        hist, counts = self._total[..., :-1], self._total[..., -1].contiguous()
-        cdf = hist.cumsum(-1, dtype=torch.int32)
-        # Every real input contributes one histogram entry to every expert.
-        tokens = cdf[:, 0, -1]
-        valid = (cdf[:, :, -1] == tokens[:, None]).all()
-        if not (valid & (counts.sum(-1) == tokens * self._k).all()):
-            raise RuntimeError(
-                "Router histograms or assignments disagree with token counts"
-            )
-
-        bias = torch.stack([r.balance_selection_bias for r in self._routers])
-        low, width = _range(bias)
-        # Interpolate within the bin containing the k/E quantile. Only
-        # relative biases matter, so keep the new estimate centered.
-        target = (tokens * (self._k.float() / bias.size(1)))[:, None, None]
-        index = (cdf < target).sum(-1, keepdim=True)
-        count = hist.gather(-1, index)
-        before = cdf.gather(-1, index) - count
-        fraction = (target - before) / count.clamp_min(1)
-        estimate = low + width * (index + fraction).squeeze(-1)
-        estimate -= estimate.mean(-1, keepdim=True)
-        gain = (tokens > 0).float().mul_(self._gain)
-        return bias.lerp(estimate, gain[:, None]), counts
-
     @contextmanager
     def update(self, group: dist.ProcessGroup | None) -> Generator[Tensor]:
         """Validate counts before optimizer.step() and commit only on success."""
         if group is not None:
             dist.all_reduce(self._total, group=group)
-        updated, counts = self._estimate()
+        biases: list[Tensor] = [r.balance_selection_bias for r in self._routers]
+        bias = torch.stack(biases)
+        estimate = _compiled_estimate if bias.is_cuda else _estimate
+        valid, counts, threshold, gain = estimate(
+            self._total, bias, self._k, self._quantile, self._gain
+        )
+        if not valid:
+            raise RuntimeError(
+                "Router histograms or assignments disagree with token counts"
+            )
+        # Keep the eager reduction order when centering the bias.
+        threshold -= threshold.mean(-1, keepdim=True)
+        updated = bias.lerp(threshold, gain)
         yield counts
-        for router, value in zip(self._routers, updated, strict=True):
-            router.balance_selection_bias.copy_(value)
+        torch._foreach_copy_(biases, updated.unbind())
