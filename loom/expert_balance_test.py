@@ -55,14 +55,14 @@ def test_collection_preserves_ties_weights_and_gradients(device: str) -> None:
 
 @pytest.mark.gpu
 def test_compiled_bins_at_boundaries() -> None:
-    bias = torch.linspace(-0.1, 0.1, 32, device="cuda")
-    low, width = expert_balance._range(bias)
-    cutoff = bias.new_full((expert_balance._BINS, 1), 0.5)
-    edges = cutoff - low - torch.arange(len(cutoff), device="cuda")[:, None] * width
-    scores = edges.expand(-1, len(bias)).contiguous()
+    half = _QB.bins // 2
+    offset = torch.arange(-half, half, device="cuda", dtype=torch.float32)
+    edges = offset / (half - offset.abs()).clamp_min(0.5)
     for direction in (-torch.inf, torch.inf):
-        adjacent = torch.nextafter(scores, torch.full_like(scores, direction))
-        args = bias, torch.cat((scores, adjacent)), cutoff.repeat(2, 1)
+        adjacent = torch.nextafter(edges, torch.full_like(edges, direction))
+        scores = torch.stack((edges, adjacent, torch.zeros_like(edges)), 1)
+        ids = torch.tensor([0, 1], device="cuda").expand(len(scores), -1)
+        args = scores, ids, _QB.bins
         assert torch.equal(
             expert_balance._compiled_bins(*args), expert_balance._histogram_bins(*args)
         )
@@ -71,16 +71,13 @@ def test_compiled_bins_at_boundaries() -> None:
 @pytest.mark.gpu
 def test_compiled_estimate_matches_eager() -> None:
     torch.manual_seed(42)
-    bias = torch.randn(4, 37, device="cuda")
     k = torch.arange(2, 6, device="cuda")
-    total = torch.randint(
-        64, (*bias.shape, expert_balance._BINS + 1), device="cuda", dtype=torch.int32
-    )
+    total = torch.randint(64, (4, 37, _QB.bins + 1), device="cuda", dtype=torch.int32)
     # Give each router 37,000 tokens with equal assignment counts per expert.
     total[..., -2] = 37_000 - total[..., :-2].sum(-1)
     total[..., -1] = 1000 * k[:, None]
     total[-1].zero_()
-    args = total, bias, k, k.float() / bias.size(1), 0.5
+    args = total, k, k.float() / 37
     torch.testing.assert_close(
         expert_balance._compiled_estimate(*args),
         expert_balance._estimate(*args),
@@ -91,7 +88,7 @@ def test_compiled_estimate_matches_eager() -> None:
 
 @torch.no_grad()
 @pytest.mark.parametrize(
-    "config", [_QB, ExpertBalanceConfig.quantile_balancing(gain=0.5)]
+    "config", [_QB, ExpertBalanceConfig.quantile_balancing(gain=0.5, bins=1023)]
 )
 def test_masked_quantiles_across_routers(config: ExpertBalanceConfig) -> None:
     torch.manual_seed(23)
@@ -103,13 +100,13 @@ def test_masked_quantiles_across_routers(config: ExpertBalanceConfig) -> None:
     gate.weight.requires_grad_()
     router = SigmoidRouter(8, 8, 2)
     assert router.balance_selection_bias is router.e_score_correction_bias
-    bias = torch.linspace(-0.07, 0.07, 8)
+    bias = torch.linspace(0.93, 1.07, 8)
     for r in (router, gate):
         r.weight.copy_(torch.eye(8))
         r.balance_selection_bias.copy_(bias)
     model = nn.ModuleList([router, gate, SigmoidRouter(8, 4, 2).requires_grad_(False)])
     balance = ExpertBalance.for_model(model, config)
-    assert balance is not None
+    assert balance is not None and balance._total.size(-1) == config.bins + 1
     rows = torch.randn(8192, 8)
     mask = torch.arange(len(rows)) % 3 != 0
     for part in (slice(0, 1301), slice(1301, None)):
@@ -119,13 +116,13 @@ def test_masked_quantiles_across_routers(config: ExpertBalanceConfig) -> None:
         balance.accumulate()
     with balance.update(None) as counts:
         assert torch.equal(gate.bias, bias)
-    scores = rows[mask].sigmoid()
+    corrected = rows[mask].sigmoid() + bias
     for r, count in zip((router, gate), counts, strict=True):
         k = r.top_k
-        ranked, ids = (scores + bias).topk(k + 1)
+        ranked, ids = corrected.topk(k + 1)
         assert torch.equal(count, torch.bincount(ids[:, :k].flatten(), minlength=8))
-        exact = torch.quantile(ranked[:, -1:] - scores, k / 8, dim=0)
-        expected = bias.lerp(exact - exact.mean(), config.gain)
+        delta = torch.quantile(ranked[:, -1:] - corrected, k / 8, dim=0)
+        expected = bias + config.gain * (delta - delta.mean())
         torch.testing.assert_close(
             r.balance_selection_bias, expected, atol=4e-3 * config.gain, rtol=0
         )

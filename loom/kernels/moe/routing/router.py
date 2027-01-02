@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import triton
@@ -258,26 +258,13 @@ class _SigmoidTopK(Function):
         return dx, None, None, None, None, None
 
 
-def biased_topk(
-    scores: Tensor,
-    bias: Tensor,
-    k: int,
-    observe: Callable[[Tensor, Tensor, Tensor], None] | None = None,
-) -> Tensor:
-    """Select by corrected score and optionally report the best rejected score."""
-    corrected = scores.detach() + bias.detach()
-    ids = corrected.topk(k, sorted=False).indices
-    if observe is not None:
-        # Keep the exact same top-k order and tie breaking as an unobserved
-        # forward. The best unselected score is the (k+1)st.
-        cutoff = corrected.scatter_(-1, ids, -torch.inf).amax(-1, keepdim=True)
-        del corrected
-        observe(
-            scores.detach().reshape(-1, scores.size(-1)),
-            cutoff.reshape(-1, 1),
-            ids.reshape(-1, k),
-        )
-    return ids
+@dataclass(frozen=True, slots=True)
+class SigmoidTopKResult:
+    """Chosen probabilities and IDs, plus detached corrected scores when available."""
+
+    chosen: Tensor
+    ids: Tensor
+    scores: Tensor | None = None
 
 
 def sigmoid_topk(
@@ -288,8 +275,7 @@ def sigmoid_topk(
     cached: tuple[Tensor, Tensor] | None = None,
     *,
     bias_on_logits: bool = False,
-    observe: Callable[[Tensor, Tensor, Tensor], None] | None = None,
-) -> tuple[Tensor, Tensor]:
+) -> SigmoidTopKResult:
     """Return selected sigmoid probabilities and IDs for a bias-corrected router."""
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
         raise ValueError("Expected router input [T,H], weights [E,H] and bias [E]")
@@ -299,15 +285,18 @@ def sigmoid_topk(
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.is_contiguous()
         and not weight.requires_grad
-        and observe is None
         and bias.is_contiguous()
         and bias.dtype == torch.float32
         and 1 <= k <= 16
         and k <= weight.size(0) <= 1024
     ):
-        return _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
+        chosen, ids = _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
+        return SigmoidTopKResult(chosen, ids)
     logits = router_projection(x, weight)
-    scores = logits.sigmoid()
-    keys = logits if bias_on_logits else scores
-    ids = cached[1] if cached is not None else biased_topk(keys, bias, k, observe)
-    return gather_scores(scores, ids), ids
+    probs = logits.sigmoid()
+    if cached is None:
+        scores = (logits if bias_on_logits else probs).detach() + bias.detach()
+        ids = scores.topk(k, sorted=False).indices
+    else:
+        scores, ids = None, cached[1]
+    return SigmoidTopKResult(gather_scores(probs, ids), ids, scores)

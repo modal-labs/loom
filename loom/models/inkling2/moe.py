@@ -8,9 +8,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from loom.expert_balance import BalanceableRouter, expert_observer
+from loom.expert_balance import BalanceableRouter, record_experts
 from loom.kernels.autograd import Function, FunctionCtx
-from loom.kernels.moe.routing.router import biased_topk
 from loom.layers.moe_config import MoEActivation
 
 from ..moe import ExpertBank
@@ -81,8 +80,10 @@ class _Gate(nn.Module, BalanceableRouter):
                 scores = _RouterProjection.apply(x, self.weight).sigmoid()
             else:
                 scores = F.linear(x.float(), self.weight.float()).sigmoid()
-        observe = expert_observer(self) if self.training else None
-        ids = biased_topk(scores, self.bias, self.top_k, observe)
+        corrected = scores.detach() + self.bias
+        ids = corrected.topk(self.top_k, sorted=False).indices
+        if self.training:
+            record_experts(self, corrected, ids)
         selected = scores.gather(-1, ids)
         weights = selected / (selected.sum(-1, keepdim=True) + 1e-20)
         return ids, weights * self.scale

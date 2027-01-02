@@ -26,7 +26,14 @@ def test_router_projection_across_pack_sizes(
     part = slice(4055, 4168)
 
     def run(rows: Tensor) -> tuple[Tensor, ...]:
-        return router_projection(rows, weight), *sigmoid_topk(rows, weight, bias, 4)
+        logits = router_projection(rows, weight)
+        result = sigmoid_topk(rows, weight, bias, 4)
+        if trainable:
+            assert result.scores is not None and not result.scores.requires_grad
+            assert torch.equal(result.scores, logits.detach().sigmoid() + bias)
+        else:
+            assert result.scores is None
+        return logits, result.chosen, result.ids
 
     full, single = run(x), run(x[part])
     torch.testing.assert_close(tuple(t[part] for t in full), single, atol=0, rtol=0)

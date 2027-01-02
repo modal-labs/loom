@@ -12,7 +12,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
-from loom.expert_balance import BalanceableRouter, balanceable_routers, expert_observer
+from loom.expert_balance import BalanceableRouter, balanceable_routers, record_experts
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
@@ -139,14 +139,12 @@ class SigmoidRouter(nn.Module, BalanceableRouter):
         self, rows: Tensor, routes: LayerRouting | None = None
     ) -> tuple[Tensor, Tensor]:
         cached = routes.experts if routes is not None else None
-        chosen, ids = sigmoid_topk(
-            rows,
-            self.weight,
-            self.e_score_correction_bias,
-            self.top_k,
-            cached,
-            observe=expert_observer(self) if self.training and cached is None else None,
+        result = sigmoid_topk(
+            rows, self.weight, self.e_score_correction_bias, self.top_k, cached
         )
+        chosen, ids = result.chosen, result.ids
+        if self.training:
+            record_experts(self, result.scores, ids)
         if routes is not None and cached is None:
             # Cache only the top-k probabilities and IDs, never full scores.
             routes.experts = (chosen.detach(), ids)

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
 
 import torch
@@ -19,10 +18,9 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class BalanceableRouter(Protocol):
-    """Select experts by adding a bias to probabilities in [0, 1].
+    """Report the bias-corrected scores and selected IDs to record_experts.
 
-    During training, pass expert_observer(self) to biased_topk to report
-    the raw probabilities, cutoff and selected IDs from the same forward.
+    The selection bias is frozen FP32 and does not contribute to mixture weights.
     """
 
     top_k: int
@@ -45,42 +43,50 @@ def balanceable_routers(
     ]
 
 
+_DEFAULT_BINS = 1000
+
+
 @dataclass(frozen=True, kw_only=True)
 class ExpertBalanceConfig:
     """Expert load balancing for trainable routers with a selection bias."""
 
     gain: float
+    bins: int = _DEFAULT_BINS
 
     def __post_init__(self) -> None:
         if not 0 < self.gain <= 1:
             raise ValueError("Expected expert balance gain in (0, 1]")
+        if not isinstance(self.bins, int) or self.bins < 2:
+            raise ValueError("Expected at least two histogram bins")
 
     @classmethod
-    def quantile_balancing(cls, *, gain: float = 1.0) -> Self:
+    def quantile_balancing(
+        cls, *, gain: float = 1.0, bins: int = _DEFAULT_BINS
+    ) -> Self:
         """Move each selection bias toward its estimated load-balancing quantile.
 
         A gain of 1 takes the full update. Smaller values smooth it across steps.
+        More bins improve resolution and increase memory and all-reduce size.
         See Kimi K3, §2.3.3, Eq. 14 (https://arxiv.org/pdf/2607.24653#page=8).
         """
-        return cls(gain=gain)
+        return cls(gain=gain, bins=bins)
 
 
-_BINS = 1000
 _active: ContextVar[tuple[ExpertBalance, Tensor | None] | None] = ContextVar(
     "loom_expert_balance", default=None
 )
 
 
-def expert_observer(
-    router: BalanceableRouter,
-) -> Callable[[Tensor, Tensor, Tensor], None] | None:
+def record_experts(
+    router: BalanceableRouter, scores: Tensor | None, ids: Tensor
+) -> None:
+    """Record the scores used for top-k selection on the original forward."""
     active = _active.get()
-    if active is None:
-        return None
+    if active is None or scores is None:
+        return
     balance, mask = active
-    if router not in balance._index:
-        return None
-    return partial(balance._record, router, mask=mask)
+    if (layer := balance._index.get(router)) is not None:
+        balance._record(layer, scores, ids, mask)
 
 
 def align_expert_mask(layout: TokenLayout) -> None:
@@ -93,30 +99,20 @@ def align_expert_mask(layout: TokenLayout) -> None:
         _active.set((balance, layout.to_contiguous(mask[None]).flatten()))
 
 
-def _range(bias: Tensor) -> tuple[Tensor, Tensor]:
-    # Since scores are in [0, 1], every required bias fits in this interval.
-    low = bias.amin(-1, keepdim=True) - 1
-    return low, (bias.amax(-1, keepdim=True) + 1 - low) / _BINS
-
-
-def _histogram_bins(bias: Tensor, scores: Tensor, cutoff: Tensor) -> Tensor:
-    # Histogram the bias each expert would need to beat the (k+1)st score.
-    low, width = _range(bias)
-    return (cutoff - scores).sub_(low).div_(width).int().clamp_(0, _BINS - 1)
-
-
-# Approximate division can move a value across a bin boundary.
-_compiled_bins = torch.compile(
-    _histogram_bins,
-    fullgraph=True,
-    dynamic=True,
-    options={"eager_numerics.division_rounding": True},
-)
+def _histogram_bins(scores: Tensor, ids: Tensor, bins: int) -> Tensor:
+    # Mask the actual winners to preserve top-k tie breaking. Each expert
+    # needs this much additional bias to beat the best rejected score.
+    selected = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, ids, True)
+    cutoff = scores.masked_fill(selected, -torch.inf).amax(-1, keepdim=True)
+    gap = cutoff - scores
+    # Fixed bins across ranks, narrow near zero and wider for large gaps.
+    scaled = gap / (1 + gap.abs())
+    return ((scaled + 1) * (bins / 2)).int().clamp_(0, bins - 1)
 
 
 def _estimate(
-    total: Tensor, bias: Tensor, k: Tensor, quantile: Tensor, gain: float
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    total: Tensor, k: Tensor, quantile: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
     hist, counts = total[..., :-1], total[..., -1].contiguous()
     cdf = hist.cumsum(-1, dtype=torch.int32)
     # Every real input contributes one histogram entry to every expert.
@@ -131,17 +127,21 @@ def _estimate(
     count = hist.gather(-1, index)
     before = cdf.gather(-1, index) - count
     fraction = (target - before) / count.clamp_min(1)
-    low, width = _range(bias)
-    estimate = low + width * (index + fraction).squeeze(-1)
-    return valid, counts, estimate, (tokens > 0).float()[:, None] * gain
+    # Invert the bin mapping, capping the tails half a bin from infinity.
+    half = hist.size(-1) / 2
+    offset = (index + fraction).squeeze(-1) - half
+    delta = offset / (half - offset.abs()).clamp_min(0.5)
+    return valid, counts, delta.masked_fill_(tokens[:, None] == 0, 0)
 
 
-_compiled_estimate = torch.compile(
-    _estimate,
+# Approximate division can move a value across a bin boundary.
+_compile = torch.compile(
     fullgraph=True,
     dynamic=True,
     options={"emulate_precision_casts": True, "eager_numerics.division_rounding": True},
 )
+_compiled_bins = _compile(_histogram_bins)
+_compiled_estimate = _compile(_estimate)
 
 
 class ExpertBalance:
@@ -186,7 +186,7 @@ class ExpertBalance:
         # One collective covers every layer. Each expert's last bin holds
         # its assignment count, the rest form its threshold histogram.
         self._total = torch.zeros(
-            len(routers), experts, _BINS + 1, dtype=torch.int32, device=device
+            len(routers), experts, config.bins + 1, dtype=torch.int32, device=device
         )
         self._pending = torch.empty_like(self._total)
         self._one = self._total.new_ones(1)
@@ -215,16 +215,13 @@ class ExpertBalance:
 
     @torch.no_grad()
     def _record(
-        self,
-        router: BalanceableRouter,
-        scores: Tensor,
-        cutoff: Tensor,
-        ids: Tensor,
-        mask: Tensor | None,
+        self, layer: int, scores: Tensor, ids: Tensor, mask: Tensor | None
     ) -> None:
-        stats = self._pending[self._index[router]]
+        stats = self._pending[layer]
+        scores = scores.reshape(-1, scores.size(-1))
+        ids = ids.reshape(-1, ids.size(-1))
         bin_indices = _compiled_bins if scores.is_cuda else _histogram_bins
-        bins = bin_indices(router.balance_selection_bias, scores, cutoff)
+        bins = bin_indices(scores, ids, stats.size(1) - 1)
         valid = self._one if mask is None else mask
         stats[:, :-1].scatter_add_(1, bins.T, valid.expand_as(bins.T))
         stats[:, -1].scatter_add_(
@@ -239,18 +236,14 @@ class ExpertBalance:
         """Validate counts before optimizer.step() and commit only on success."""
         if group is not None:
             dist.all_reduce(self._total, group=group)
-        biases: list[Tensor] = [r.balance_selection_bias for r in self._routers]
-        bias = torch.stack(biases)
-        estimate = _compiled_estimate if bias.is_cuda else _estimate
-        valid, counts, threshold, gain = estimate(
-            self._total, bias, self._k, self._quantile, self._gain
-        )
+        estimate = _compiled_estimate if self._total.is_cuda else _estimate
+        valid, counts, delta = estimate(self._total, self._k, self._quantile)
         if not valid:
             raise RuntimeError(
                 "Router histograms or assignments disagree with token counts"
             )
-        # Keep the eager reduction order when centering the bias.
-        threshold -= threshold.mean(-1, keepdim=True)
-        updated = bias.lerp(threshold, gain)
+        # Only relative scores matter. Keep the eager reduction order.
+        delta -= delta.mean(-1, keepdim=True)
         yield counts
-        torch._foreach_copy_(biases, updated.unbind())
+        biases: list[Tensor] = [r.balance_selection_bias for r in self._routers]
+        torch._foreach_add_(biases, delta.unbind(), alpha=self._gain)
