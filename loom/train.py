@@ -568,19 +568,22 @@ class Trainer:
         with self._execution(microbatch, backward=backward) as batch:
             # Count real inputs, including masked prompts, exactly once.
             # Checkpoint replay during backward must not record a second visit.
+            balance = self._balance if backward else None
             collect = nullcontext()
-            if backward and self._balance is not None:
+            if balance is not None:
                 docs = batch["layout"].documents
                 mask = None
                 if docs.real_lengths != docs.physical_lengths:
                     mask = batch["row_indices"].flatten() >= 0
-                collect = self._balance.collect(mask)
+                collect = balance.collect(mask)
             with collect:
                 loss, scores, metrics = microbatch_loss(
                     self.model, batch, self.head_chunk_size, fn
                 )
             if backward:
                 loss.backward()
+                if balance is not None:
+                    balance.accumulate()
         return restore_result(
             microbatch, self.context_group, batch["row_indices"], loss, scores, metrics
         )

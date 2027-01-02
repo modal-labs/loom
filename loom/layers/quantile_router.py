@@ -79,7 +79,9 @@ class QuantileRouter(nn.Module):
         active = _active.get()
         if active is not None and self.training:
             balance, mask = active
-            cutoff = ranked[:, self.top_k : self.top_k + 1]
+            # Release both full sort outputs before binning every score.
+            cutoff = ranked[:, self.top_k : self.top_k + 1].contiguous()
+            del ranked, order
             balance._record(self, scores, cutoff, ids, mask)
         chosen = gather_scores(scores, ids)
         return chosen / chosen.sum(-1, keepdim=True).clamp_min(1e-20), ids
@@ -112,25 +114,28 @@ class RouterBalance:
         self._gain = torch.tensor(
             [r.gain for r in routers], dtype=torch.float32, device=device
         )
-        self._packed = torch.zeros(
+        # Per layer, pack the input count followed by each expert's
+        # histogram and assignment count. One collective covers all layers.
+        self._total = torch.zeros(
             len(routers), 1 + experts * (_BINS + 1), dtype=torch.int32, device=device
         )
-        self._tokens = self._packed[:, 0]
-        self._stats = self._packed[:, 1:].view(len(routers), experts, _BINS + 1)
+        self._pending = torch.empty_like(self._total)
+        self._stats = self._pending[:, 1:].view(len(routers), experts, _BINS + 1)
+        self._one = self._total.new_ones(1)
 
     @contextmanager
     def collect(self, mask: Tensor | None) -> Generator[None]:
         """Enter only for original forwards, never checkpoint recomputation."""
-        # A rejected custom loss must not contribute to a later retry.
-        previous = self._packed.clone()
+        self._pending.zero_()
         token = _active.set((self, mask.int() if mask is not None else None))
         try:
             yield
-        except BaseException:
-            self._packed.copy_(previous)
-            raise
         finally:
             _active.reset(token)
+
+    def accumulate(self) -> None:
+        """Count this microbatch only once its backward pass has succeeded."""
+        self._total.add_(self._pending)
 
     @torch.no_grad()
     def _record(
@@ -148,28 +153,24 @@ class RouterBalance:
         # The (k+1)st corrected score is the boundary a candidate must beat.
         # Histogram the bias required to reach it for every expert and token.
         low, width = _range(router.e_score_correction_bias)
-        bins = ((cutoff - scores - low) / width).long().clamp_(0, _BINS - 1)
-        valid = (
-            scores.new_ones(len(scores), dtype=torch.int32) if mask is None else mask
-        )
-        self._tokens[layer].add_(len(scores) if mask is None else mask.sum())
+        bins = (cutoff - scores).sub_(low).div_(width).int().clamp_(0, _BINS - 1)
+        valid = self._one if mask is None else mask
+        self._pending[layer, 0].add_(len(scores) if mask is None else mask.sum())
         stats[:, :-1].scatter_add_(1, bins.T, valid.expand_as(bins.T))
         stats[:, -1].scatter_add_(
             0, ids.flatten(), valid[:, None].expand_as(ids).flatten()
         )
 
     def clear(self) -> None:
-        self._packed.zero_()
+        self._total.zero_()
 
     @torch.no_grad()
     def prepare(self, group: dist.ProcessGroup | None) -> _BalanceUpdate:
-        """Validate a single pooled snapshot before any optimizer state changes."""
-        packed = self._packed
+        """Reduce once per step. Trainer clears the totals even if the step fails."""
         if group is not None:
-            packed = packed.clone()
-            dist.all_reduce(packed, group=group)
-        tokens = packed[:, 0]
-        stats = packed[:, 1:].view_as(self._stats)
+            dist.all_reduce(self._total, group=group)
+        tokens = self._total[:, 0]
+        stats = self._total[:, 1:].view_as(self._stats)
         hist, counts = stats[:, :, :-1], stats[:, :, -1].contiguous()
         cdf = hist.cumsum(-1, dtype=torch.int32)
         valid = (cdf[:, :, -1] == tokens[:, None]).all()

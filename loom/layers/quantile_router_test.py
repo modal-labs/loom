@@ -57,6 +57,7 @@ def test_masked_quantiles_are_partition_invariant() -> None:
     with balance.collect(mask):
         for router in routers:
             router(rows)
+    balance.accumulate()
     reference = balance.prepare(None)
     balance.clear()
     for router in routers:
@@ -68,9 +69,11 @@ def test_masked_quantiles_are_partition_invariant() -> None:
     with balance.collect(mask[:1301]):
         for router in routers:
             router(rows[:1301])
+    balance.accumulate()
     with balance.collect(None):
         for router in routers:
             router(rows[1301:][mask[1301:]])
+    balance.accumulate()
     update = balance.prepare(None)
     assert torch.equal(update.counts, reference.counts)
     assert torch.equal(update.biases, reference.biases)
@@ -96,6 +99,7 @@ def test_empty_and_repeated_layer_visits() -> None:
     rows = torch.randn(7, 4)
     with balance.collect(torch.zeros(len(rows), dtype=torch.bool)):
         router(rows)
+    balance.accumulate()
     update = balance.prepare(None)
     update.apply()
     assert not update.counts.any()
@@ -103,6 +107,7 @@ def test_empty_and_repeated_layer_visits() -> None:
     with balance.collect(None):
         router(rows)
         router(rows)
+    balance.accumulate()
     assert balance.prepare(None).counts.sum() == len(rows) * 2 * router.top_k
 
 
@@ -114,6 +119,7 @@ def test_invalid_counts_leave_bias_unchanged(column: int) -> None:
         for router in routers:
             router(torch.randn(10, 4))
     balance._stats[-1, 0, column] += 1
+    balance.accumulate()
     with pytest.raises(RuntimeError, match="token counts"):
         balance.prepare(None)
     assert all(not r.e_score_correction_bias.any() for r in routers)

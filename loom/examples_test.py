@@ -196,6 +196,13 @@ def test_balance_only_on_successful_steps() -> None:
         trainer.forward_backward(batch)
         with pytest.raises(ValueError, match="scalar loss"):
             trainer.forward_backward(batch, chunk_loss_fn=lambda chunk: chunk.logits)
+        with (
+            patch.object(
+                torch.Tensor, "backward", side_effect=RuntimeError("backward")
+            ),
+            pytest.raises(RuntimeError, match="backward"),
+        ):
+            trainer.forward_backward(batch)
         trainer.forward(batch)
         trainer.forward_backward(batch)
         with pytest.raises(ValueError):
