@@ -39,7 +39,7 @@ from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
-from .layers.quantile_router import QuantileRouter, RouterBalance
+from .layers.quantile_router import RouterBalance
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .optimizer import AdamWConfig, Optimizer, OptimizerConfig
@@ -435,13 +435,7 @@ class Trainer:
         # must never change expert selection for another adapter.
         self._balance = None
         if optimizer is not None and optimizer.shards is not None:
-            routers = [
-                m
-                for m in self.model.modules()
-                if isinstance(m, QuantileRouter) and m.weight.requires_grad
-            ]
-            if routers:
-                self._balance = RouterBalance(routers)
+            self._balance = RouterBalance.for_model(self.model)
         self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),

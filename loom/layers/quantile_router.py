@@ -104,6 +104,16 @@ class _BalanceUpdate:
 class RouterBalance:
     """Pool pre-dispatch assignments over all token owners at the step boundary."""
 
+    @classmethod
+    def for_model(cls, model: nn.Module) -> Self | None:
+        """Share one accumulator across the model's trainable quantile routers."""
+        routers = [
+            m
+            for m in model.modules()
+            if isinstance(m, QuantileRouter) and m.weight.requires_grad
+        ]
+        return cls(routers) if routers else None
+
     def __init__(self, routers: list[QuantileRouter]) -> None:
         if not routers:
             raise ValueError("Expected at least one quantile router")

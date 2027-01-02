@@ -41,6 +41,16 @@ def test_ties_and_checkpoint_precision() -> None:
     assert torch.equal(chosen, ids[5:6])
 
 
+def test_discover_only_trainable_routers() -> None:
+    frozen = QuantileRouter(4, 4, 2).requires_grad_(False)
+    model = torch.nn.ModuleList([frozen])
+    assert RouterBalance.for_model(model) is None
+    model.append(QuantileRouter(4, 8, 2))
+    balance = RouterBalance.for_model(model)
+    assert balance is not None
+    assert balance.prepare(None).counts.shape == (1, 8)
+
+
 def test_masked_quantiles_are_partition_invariant() -> None:
     torch.manual_seed(23)
     routers = [QuantileRouter(8, 8, 2, gain=0.5), QuantileRouter(8, 8, 3, gain=1)]
