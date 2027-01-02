@@ -9,6 +9,7 @@ import cutlass as c
 import torch
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
+from quack.blockscaled import convert as cvt
 from quack.rounding import cvt_f32x4_f8x4_rs, philox
 from torch import Tensor
 
@@ -25,27 +26,12 @@ if TYPE_CHECKING:
 
 def _decode_pair(q: Int32, scale: Int32, fmt: str, pair: int) -> Int32:
     if fmt == "mxfp8":
-        halves = "{_,b}" if pair else "{b,_}"
-        return packed_op(
-            "{ .reg .b16 b; .reg .b32 x; mov.b32 "
-            + halves
-            + ",$1; cvt.rn.bf16x2.e4m3x2 x,b; mul.rn.bf16x2 $0,x,$2; }",
-            q,
-            scale,
-        )
+        return cvt.mul_bf16x2(cvt.e4m3x2_to_bf16x2(q, hi=bool(pair)), scale)
     # E2M1 times E4M3 is exact in BF16. Only MXFP4 canonicalizes minus zero.
-    mul = (
-        "mul.rn.bf16x2 $0,x,$2;"
-        if fmt == "nvfp4"
-        else "mov.b32 z,0; fma.rn.bf16x2 $0,x,$2,z;"
-    )
-    return packed_op(
-        "{ .reg .b8 b; .reg .b32 x,z; cvt.u8.u32 b,$1; cvt.rn.bf16x2.e2m1x2 x,b; "
-        + mul
-        + " }",
-        q >> (8 * pair),
-        scale,
-    )
+    values = cvt.decode_e2m1x8_to_bf16x8_cvt(q)[pair]
+    if fmt == "mxfp4":
+        return cvt.fma_bf16x2_bcast(values, scale, Int32(0), hi=False)
+    return cvt.mul_bf16x2(values, scale)
 
 
 def _nan_flags(a: Int32, b: Int32, d: Int32, e: Int32) -> Int32:

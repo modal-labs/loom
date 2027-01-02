@@ -977,7 +977,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8,<4" },
-    { name = "quack-kernels", extras = ["cu13"], marker = "sys_platform == 'linux'", url = "https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz" },
+    { name = "quack-kernels", extras = ["cu13"], marker = "sys_platform == 'linux'", url = "https://github.com/Dao-AILab/quack/archive/cb1d6c8d6567c9e78db3336f75ab6844928a2424.tar.gz" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.9.6,<1" },
     { name = "safetensors", specifier = ">=0.4.3" },
     { name = "tilelang", marker = "sys_platform == 'linux'", specifier = "==0.1.16" },
@@ -2035,7 +2035,7 @@ wheels = [
 [[package]]
 name = "quack-kernels"
 version = "0.6.5"
-source = { url = "https://github.com/Dao-AILab/quack/archive/867ed5d9e229ccf99dcb9686a6c4e6675e1af0de.tar.gz" }
+source = { url = "https://github.com/Dao-AILab/quack/archive/cb1d6c8d6567c9e78db3336f75ab6844928a2424.tar.gz" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "cloudpickle" },
@@ -2044,7 +2044,7 @@ dependencies = [
     { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
     { name = "torch", version = "2.15.0+cu132", source = { registry = "https://download.pytorch.org/whl/cu132" } },
 ]
-sdist = { hash = "sha256:21541d0cc3c9222739e495aba5337b783ce0f29bc1239a61123776d26e99edb2" }
+sdist = { hash = "sha256:7bbb7964052442dfdb9a715a12d8092ba2b3c95efc5aed5975c6fed6831479f1" }
 
 [package.metadata]
 requires-dist = [
@@ -2058,6 +2058,7 @@ requires-dist = [
     { name = "nvidia-matmul-heuristics", marker = "extra == 'heuristics'" },
     { name = "pandas", marker = "extra == 'bench'" },
     { name = "pre-commit", marker = "extra == 'dev'" },
+    { name = "pyelftools", marker = "extra == 'dev'", specifier = ">=0.31" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "pytest-xdist", marker = "extra == 'dev'" },
     { name = "ruff", marker = "extra == 'dev'" },

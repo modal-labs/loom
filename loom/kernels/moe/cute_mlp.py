@@ -57,18 +57,14 @@ def _project(
     config: GemmConfig | None,
     residual: Tensor | None = None,
 ) -> Tensor:
-    from quack.gemm_interface import gemm_tuned
+    from ..quack import bf16_residual, gemm
 
     # LoRA update path
     if residual is not None:
-        from ..quack import bf16_residual
-
         return bf16_residual(
-            x, weights, residual, cu_seqlens_m=cu, config=config, tuned=False
+            x, weights, c=residual, cu_seqlens_m=cu, config=config, tuned=False
         )["D"]
-    out = x.new_empty((x.size(0), weights.size(-1)))
-    gemm_tuned.fn(x, weights, out, cu_seqlens_m=cu, config=config)
-    return out
+    return gemm(x, weights, cu_seqlens_m=cu, config=config, tuned=False)
 
 
 class _ExpertProjectionCtx(FunctionCtx[Tensor | None, Tensor | None, Tensor]):

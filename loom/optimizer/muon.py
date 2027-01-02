@@ -83,8 +83,8 @@ def _orthogonalize(x: Tensor) -> Tensor:
         from quack.gemm_interface import gemm_add, gemm_symmetric
 
         for a, b, c in _POLAR_EXPRESS:
-            gram = gemm_symmetric(x, x.mT)
-            poly = gemm_symmetric(gram, gram.mT, C=gram, beta=b, alpha=c)
+            gram = gemm_symmetric(x, x.mT, tuned=False)
+            poly = gemm_symmetric(gram, gram.mT, C=gram, beta=b, alpha=c, tuned=False)
             x = gemm_add(poly, x, C=x, beta=a, tuned=False)
     else:
         for a, b, c in _POLAR_EXPRESS:
