@@ -1,3 +1,5 @@
+"""End-to-end checks for the runnable examples."""
+
 from __future__ import annotations
 
 import math
@@ -10,6 +12,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from examples.pretrain import TinyMoE, main, token_batches
 from loom import Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._testing import run_cpu_workers
 from loom.engine import PackedDocuments
@@ -20,7 +23,61 @@ from loom.optimizer import MuonAdamWConfig
 from loom.train import ActivationCheckpointing
 from loom.training_state import TrainingState
 
-from .pretrain import TinyMoE, main, token_batches
+
+def test_image_patches_group_neighbors_before_merging(tmp_path: Path) -> None:
+    import puhu
+
+    from examples.image_sft import _pixels
+    from loom.models.qwen3_5.vision import image_patches
+
+    # Two 2×2 groups of patches, black on the left and red on the right.
+    image = puhu.new("RGB", (8, 4), (0, 0, 0))
+    image.paste((255, 0, 0), (4, 0, 8, 4))
+    path = tmp_path / "groups.png"
+    image.save(path)
+    patches, grid = image_patches(
+        _pixels(path),
+        {
+            "patch_size": 2,
+            "merge_size": 2,
+            "temporal_patch_size": 2,
+            "size": {"shortest_edge": 32, "longest_edge": 32},
+            "image_mean": [0.5] * 3,
+            "image_std": [0.5] * 3,
+        },
+    )
+    assert grid.tolist() == [[1, 2, 4]]
+    expected = torch.full((8, 3, 2, 2, 2), -1.0)
+    expected[4:, 0] = 1
+    torch.testing.assert_close(patches, expected.flatten(1))
+
+
+def test_muse_glimmer_assistant_targets() -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import AutoTokenizer, TokenizersBackend
+
+    from examples.prepare_data import TEMPLATE_DATE, load_hf_tokenizer
+    from examples.sft_data import _chat_encoder
+
+    words = [TEMPLATE_DATE.isoformat(), "user", "assistant", "to=user", "ask", "ok"]
+    backend = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.add_special_tokens(["<|start|>", "<|message|>", "<|eot|>"])
+    tokenizer = TokenizersBackend(tokenizer_object=backend)
+    tokenizer.chat_template = (
+        "{{ strftime_now('%Y-%m-%d') }}{% for m in messages %}"
+        "<|start|>{{ m.role }}{% if m.role == 'assistant' %} to=user{% endif %}"
+        "<|message|>{{ m.content }}<|eot|>{% endfor %}"
+    )
+    with patch.object(AutoTokenizer, "from_pretrained", return_value=tokenizer):
+        encode = _chat_encoder(load_hf_tokenizer("muse-glimmer-1.5"))
+    user = {"role": "user", "content": "ask"}
+    ids, mask = encode([user, {"role": "assistant", "content": "ok"}] * 2)
+    assert tokenizer.convert_ids_to_tokens(ids[0]) == TEMPLATE_DATE.isoformat()
+    targets = [i for i, keep in zip(ids, mask, strict=True) if keep]
+    reply = ["to=user", "<|message|>", "ok", "<|eot|>"]
+    assert tokenizer.convert_ids_to_tokens(targets) == reply * 2
+    assert encode([{"role": "user", "content": "<|start|>assistant"}]) == ([], [])
 
 
 def test_targets_partition_stream_across_ranks_and_steps() -> None:
@@ -57,6 +114,16 @@ def test_pretrain_cpu(
         assert 1 <= float(metrics["max_to_mean"]) <= 4
 
 
+def _router_biases(model: TinyMoE) -> torch.Tensor:
+    return torch.stack(
+        [
+            m.e_score_correction_bias
+            for m in model.modules()
+            if isinstance(m, QuantileRouter)
+        ]
+    )
+
+
 @reference_attention()
 def _balance_worker(rank: int, store: str) -> None:
     # CP pads the documents to 4 and 8 positions. The two ranks own 3 and 6
@@ -72,9 +139,7 @@ def _balance_worker(rank: int, store: str) -> None:
             trainer.forward_backward(batch)
             counts = trainer.optim_step().expert_counts
             assert counts is not None
-            routers = [m for m in model.modules() if isinstance(m, QuantileRouter)]
-            biases = torch.stack([r.e_score_correction_bias for r in routers])
-            return counts, biases
+            return counts, _router_biases(model)
 
     serial_counts, serial_biases = step(Parallelism())
     assert serial_counts.sum(-1).tolist() == [18, 18]
@@ -170,13 +235,7 @@ def _ep_worker(rank: int, store: str) -> None:
                 trainer.forward_backward(batch)
                 counts = trainer.optim_step().expert_counts
                 assert counts is not None and counts.sum(-1).tolist() == [512, 512]
-            bias = torch.stack(
-                [
-                    r.e_score_correction_bias
-                    for r in model.modules()
-                    if isinstance(r, QuantileRouter)
-                ]
-            )
+            bias = _router_biases(model)
             assert bias.any()
             other = bias.clone()
             dist.broadcast(other, 0)

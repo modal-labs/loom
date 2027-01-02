@@ -83,17 +83,6 @@ We trained Qwen3.6-35B-A3B for 100 RL steps on MiMo coding tasks with [Spindle](
 
 Full fine-tuning support is still early on, and it isn't as feature-complete as LoRA yet. However, Loom's kernels are much faster on some long-context workloads. With 64k-token sequences on 32 GB200s, Loom fine-tunes GLM-5.3-Flash at [7.73× Megatron-Core's throughput](https://github.com/modal-labs/loom/pull/194).
 
-### Pretraining
-
-[Pretrain a small MoE from scratch](examples/pretrain.py) with Qwen3 attention, two active experts out of eight per layer, and Muon. The example runs three steps on a counting sequence by default. The first command works on CPU or a supported GPU. The second uses two GPUs with peer access.
-
-```bash
-uv run python -m examples.pretrain
-uv run torchrun --standalone --nproc-per-node=2 -m examples.pretrain --ep 2
-```
-
-For your own data, pass `--data tokens.bin --vocab-size 32000` with the vocabulary size of your tokenizer. Supply a flat array of unsigned 32-bit token IDs. Each rank reads `--context-length` new targets per step, with one initial context token for the stream.
-
 ### Multiple LoRA adapters
 
 Set `num_adapters` and `max_lora_rank` to reserve space, then pass one adapter index per document. Each adapter can step on its own schedule.
@@ -289,10 +278,6 @@ For ZeRO-1 and single-axis FSDP, Muon assigns each split matrix to one rank. Two
 
 ### Mixture of experts
 
-For pretraining, [`loom.layers.QuantileRouter`](loom/layers/quantile_router.py) learns a selection bias without an auxiliary loss. The mixture weights use the original sigmoid scores. Use routers with the same expert count throughout the model and `1 < top_k < experts`.
-
-During full training, `trainer.forward_backward()` collects routing statistics. Masked prompts count toward load and padding is excluded. After a successful update, `trainer.optim_step()` moves each bias toward the estimated threshold for selecting that expert on `top_k / experts` of inputs. Its `expert_counts` metric reports global assignments before dispatch, one row per router.
-
 Loom balances routed experts across GPUs and overlaps communication with computation. The [MoE API](loom/layers/moe.py) supports both local and expert-parallel execution.
 
 | Frozen expert format | Blackwell | Hopper |
@@ -325,6 +310,21 @@ SFT traces a separate replay per rank. Open `traces/rank-0000.json.gz` in [Perfe
 - `--trace-activities cpu,cuda` (default) records both timelines and labels GPU work. Use `cuda` for GPU events alone, without Loom labels.
 - `--trace-stacks` adds Python call sites to CPU operators.
 - `--trace-mode phases` shows microbatches and optimizer phases. The default labels layers and head chunks.
+
+### Pretraining
+
+[Pretrain a small MoE from scratch](examples/pretrain.py) with Qwen3 attention, two active experts out of eight per layer, and Muon. The example runs three steps on a counting sequence by default. The first command works on CPU or a supported GPU. The second uses two GPUs with peer access.
+
+```bash
+uv run python -m examples.pretrain
+uv run torchrun --standalone --nproc-per-node=2 -m examples.pretrain --ep 2
+```
+
+For your own data, pass `--data tokens.bin --vocab-size 32000` with the vocabulary size of your tokenizer. Supply a flat array of unsigned 32-bit token IDs. Each rank reads `--context-length` new targets per step, with one initial context token for the stream.
+
+For pretraining, [`loom.layers.QuantileRouter`](loom/layers/quantile_router.py) learns a selection bias without an auxiliary loss. The mixture weights use the original sigmoid scores. Use routers with the same expert count throughout the model and `1 < top_k < experts`.
+
+During full training, `trainer.forward_backward()` collects routing statistics. Masked prompts count toward load and padding is excluded. After a successful update, `trainer.optim_step()` moves each bias toward the estimated threshold for selecting that expert on `top_k / experts` of inputs. Its `expert_counts` metric reports global assignments before dispatch, one row per router.
 
 ## Testing
 
