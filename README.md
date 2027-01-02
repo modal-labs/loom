@@ -220,18 +220,18 @@ We measured GPT-OSS-20B on Modal with CP2 EP2, MXFP4 expert weights and MXFP8 ac
 
 | GPUs | Tokens/GPU | MoE | Peak HBM (GiB) | MFU | Tokens/s/GPU | Eager tokens/s/GPU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
-| 2× B300 | 4,096 | Graph | 23.2 / 26.4 | 24.88% | 32,424 | 26,094 |
-| 2× B300 | 8,192 | Graph | 30.2 / 35.0 | 30.27% | 39,449 | 36,857 |
-| 2× B300 | 16,384 | Graph | 44.0 / 50.1 | 34.62% | 45,119 | 46,741 |
-| 2× B300 | 32,768 | Eager | 67.4 / 78.7 | 38.35% | 49,986 | 49,930 |
-| 2× B300 | 65,536 | Eager | 118.8 / 133.7 | 40.39% | 52,639 | 52,507 |
-| 2× GB200 | 4,096 | Graph | 23.2 / 26.4 | 17.41% | 25,208 | 13,497 |
-| 2× GB200 | 8,192 | Graph | 30.2 / 34.7 | 26.32% | 38,120 | 26,208 |
-| 2× GB200 | 16,384 | Graph | 44.0 / 49.4 | 31.55% | 45,684 | 41,090 |
-| 2× GB200 | 32,768 | Eager | 67.4 / 76.5 | 34.78% | 50,371 | 49,975 |
-| 2× GB200 | 65,536 | Eager | 118.8 / 133.6 | 36.76% | 53,233 | 53,260 |
+| 2× B300 | 4,096 | Graph | 23.0 / 26.2 | 27.64% | 36,028 | 29,904 |
+| 2× B300 | 8,192 | Graph | 30.0 / 34.8 | 32.09% | 41,827 | 41,902 |
+| 2× B300 | 16,384 | Graph | 43.8 / 50.2 | 36.06% | 46,998 | 48,545 |
+| 2× B300 | 32,768 | Eager | 67.1 / 78.9 | 39.05% | 50,894 | 50,977 |
+| 2× B300 | 65,536 | Eager | 118.5 / 134.9 | 40.95% | 53,378 | 53,412 |
+| 2× GB200 | 4,096 | Graph | 23.0 / 26.0 | 18.61% | 26,949 | 14,331 |
+| 2× GB200 | 8,192 | Graph | 30.0 / 34.5 | 27.71% | 40,129 | 27,162 |
+| 2× GB200 | 16,384 | Graph | 43.8 / 49.0 | 32.57% | 47,169 | 43,076 |
+| 2× GB200 | 32,768 | Eager | 67.1 / 75.6 | 35.14% | 50,893 | 51,549 |
+| 2× GB200 | 65,536 | Eager | 118.5 / 134.8 | 37.59% | 54,442 | 54,148 |
 
-Each pair used the same host and training state with graphs resident. Peak HBM shows allocated / reserved memory per GPU.
+Both modes used the same host and training state with graphs resident. We pinned each rank to four CPU cores local to its GPU. Peak HBM shows allocated / reserved memory per GPU.
 
 ## Configuration
 
