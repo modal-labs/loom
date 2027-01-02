@@ -100,6 +100,11 @@ def align_expert_mask(layout: TokenLayout) -> None:
         _active.set((balance, layout.to_contiguous(mask[None]).flatten()))
 
 
+# Approximate division can move a value across a bin boundary.
+_COMPILE_OPTIONS: dict = {"eager_numerics.division_rounding": True}
+
+
+@torch.compile(fullgraph=True, dynamic=True, options=_COMPILE_OPTIONS)
 def _histogram_bins(scores: Tensor, ids: Tensor, bins: int) -> Tensor:
     # Mask the actual winners to preserve top-k tie breaking. Each expert
     # needs this much additional bias to beat the best rejected score.
@@ -111,6 +116,7 @@ def _histogram_bins(scores: Tensor, ids: Tensor, bins: int) -> Tensor:
     return ((scaled + 1) * (bins / 2)).int().clamp_(0, bins - 1)
 
 
+@torch.compile(fullgraph=True, dynamic=True, options=_COMPILE_OPTIONS)
 def _estimate(
     total: Tensor, k: Tensor, quantile: Tensor
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -133,16 +139,6 @@ def _estimate(
     offset = (index + fraction).squeeze(-1) - half
     delta = offset / (half - offset.abs()).clamp_min(0.5)
     return valid, counts, delta.masked_fill_(tokens[:, None] == 0, 0)
-
-
-# Approximate division can move a value across a bin boundary.
-_compile = torch.compile(
-    fullgraph=True,
-    dynamic=True,
-    options={"emulate_precision_casts": True, "eager_numerics.division_rounding": True},
-)
-_compiled_bins = _compile(_histogram_bins)
-_compiled_estimate = _compile(_estimate)
 
 
 class ExpertBalance:
@@ -221,8 +217,7 @@ class ExpertBalance:
         stats = self._pending[layer]
         scores = scores.reshape(-1, scores.size(-1))
         ids = ids.reshape(-1, ids.size(-1))
-        bin_indices = _compiled_bins if scores.is_cuda else _histogram_bins
-        bins = bin_indices(scores, ids, stats.size(1) - 1)
+        bins = _histogram_bins(scores, ids, stats.size(1) - 1)
         valid = self._one if mask is None else mask
         stats[:, :-1].scatter_add_(1, bins.T, valid.expand_as(bins.T))
         stats[:, -1].scatter_add_(
@@ -237,8 +232,7 @@ class ExpertBalance:
         """Validate counts before optimizer.step() and commit only on success."""
         if group is not None:
             dist.all_reduce(self._total, group=group)
-        estimate = _compiled_estimate if self._total.is_cuda else _estimate
-        valid, counts, delta = estimate(self._total, self._k, self._quantile)
+        valid, counts, delta = _estimate(self._total, self._k, self._quantile)
         if not valid:
             raise RuntimeError(
                 "Router histograms or assignments disagree with token counts"

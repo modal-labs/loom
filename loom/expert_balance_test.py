@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from inspect import unwrap
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,7 +65,8 @@ def test_compiled_bins_at_boundaries() -> None:
         ids = torch.tensor([0, 1], device="cuda").expand(len(scores), -1)
         args = scores, ids, _QB.bins
         assert torch.equal(
-            expert_balance._compiled_bins(*args), expert_balance._histogram_bins(*args)
+            expert_balance._histogram_bins(*args),
+            unwrap(expert_balance._histogram_bins)(*args),
         )
 
 
@@ -79,8 +81,8 @@ def test_compiled_estimate_matches_eager() -> None:
     total[-1].zero_()
     args = total, k, k.float() / 37
     torch.testing.assert_close(
-        expert_balance._compiled_estimate(*args),
         expert_balance._estimate(*args),
+        unwrap(expert_balance._estimate)(*args),
         atol=0,
         rtol=0,
     )
