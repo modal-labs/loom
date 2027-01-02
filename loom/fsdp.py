@@ -18,6 +18,7 @@ from torch.distributed.fsdp import (
 from torch.distributed.tensor import Shard
 
 from .block_scaled_tensor import BlockScaledTensor, prepare_block_scaled_fsdp
+from .expert_balance import balanceable_routers
 from .models.base import Model
 from .optimizer.accumulation import (
     configure_gradient_accumulation,
@@ -45,6 +46,11 @@ def local_parameters(model: nn.Module, layout: Parallelism) -> set[nn.Parameter]
     local = {
         p for p in model.parameters() if p.ndim == 0 or (multi and p.requires_grad)
     }
+    # Expert balancing reads and updates the whole bias between forwards,
+    # when FSDP has already resharded the projection weights.
+    local.update(
+        r.balance_selection_bias for r in balanceable_routers(model, is_trainable=True)
+    )
     # The root group would keep the full head alongside its shard throughout
     # the decoder. Replicate frozen weights to avoid both all-gathers.
     if isinstance(model, Model):

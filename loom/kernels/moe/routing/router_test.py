@@ -26,7 +26,15 @@ def test_router_projection_across_pack_sizes(
     part = slice(4055, 4168)
 
     def run(rows: Tensor) -> tuple[Tensor, ...]:
-        return router_projection(rows, weight), *sigmoid_topk(rows, weight, bias, 4)
+        logits = router_projection(rows, weight)
+        result = sigmoid_topk(rows, weight, bias, 4)
+        if trainable:
+            assert result.scores is not None and not result.scores.requires_grad
+            assert torch.equal(result.scores, logits.detach().sigmoid() + bias)
+            assert torch.equal(result.ids, result.scores.topk(4, sorted=False).indices)
+        else:
+            assert result.scores is None
+        return logits, result.chosen, result.ids
 
     full, single = run(x), run(x[part])
     torch.testing.assert_close(tuple(t[part] for t in full), single, atol=0, rtol=0)
@@ -65,17 +73,22 @@ def test_route_order_and_adjoint(experts: int, k: int) -> None:
 
 
 @pytest.mark.gpu(sm=(100, 103))
-@pytest.mark.parametrize(("width", "experts", "k"), [(4096, 288, 8), (7168, 896, 16)])
-def test_frozen_sigmoid_router_replay(width: int, experts: int, k: int) -> None:
+@pytest.mark.parametrize(
+    ("width", "experts", "k"), [(2048, 96, 6), (4096, 288, 8), (7168, 896, 16)]
+)
+@pytest.mark.parametrize("trainable", [False, True])
+def test_sigmoid_router_replay(
+    width: int, experts: int, k: int, trainable: bool
+) -> None:
     from torch.utils.checkpoint import checkpoint
 
     from loom.models.moe import LayerRouting, SigmoidRouter
 
     torch.manual_seed(452)
-    router = SigmoidRouter(width, experts, k, 2.5).cuda().requires_grad_(False)
+    router = SigmoidRouter(width, experts, k, 2.5).cuda()
     router.weight = torch.nn.Parameter(
         torch.randn(experts, width, dtype=torch.bfloat16, device="cuda") * width**-0.5,
-        requires_grad=False,
+        requires_grad=trainable,
     )
     # Ties with negative corrected scores and nonuniform, unbiased probabilities.
     router.e_score_correction_bias.fill_(-1.5)
@@ -88,12 +101,13 @@ def test_frozen_sigmoid_router_replay(width: int, experts: int, k: int) -> None:
     chosen = p.gather(1, ids)
     ref = chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * 2.5
     upstream = torch.randn_like(ref)
-    (expected,) = torch.autograd.grad(ref, x, upstream)
+    inputs = (x, router.weight) if trainable else (x,)
+    expected = torch.autograd.grad(ref, inputs, upstream)
     routes = LayerRouting()
     scores, actual = checkpoint(router, x, routes, use_reentrant=False)
     assert torch.equal(actual, ids) and torch.equal(scores, ref)
     # Changing the choice bias must leave checkpoint replay unaffected.
     router.e_score_correction_bias.normal_()
-    (dx,) = torch.autograd.grad(scores, x, upstream)
-    torch.testing.assert_close(dx, expected, rtol=0, atol=0)
+    grads = torch.autograd.grad(scores, inputs, upstream)
+    torch.testing.assert_close(grads, expected, rtol=0, atol=0)
     assert routes.experts is not None and not routes.experts[0].requires_grad

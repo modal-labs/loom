@@ -55,12 +55,13 @@ class Router(nn.Module):
         self, x: Tensor, bias: Tensor, routes: LayerRouting | None
     ) -> tuple[Tensor, Tensor]:
         cached = routes.experts if routes is not None else None
-        scores, ids = sigmoid_topk(
+        result = sigmoid_topk(
             x, self.weight, bias, self.top_k, cached, bias_on_logits=self.bias_on_logits
         )
+        chosen, ids = result.chosen, result.ids
         if routes is not None and cached is None:
-            routes.experts = (scores.detach(), ids)
-        return scores / scores.sum(-1, keepdim=True) * self.scale, ids
+            routes.experts = (chosen.detach(), ids)
+        return chosen / chosen.sum(-1, keepdim=True) * self.scale, ids
 
 
 class ShortcutMoE(nn.Module):

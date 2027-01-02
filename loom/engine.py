@@ -120,7 +120,7 @@ class StepMetrics:
     extra_metrics: dict[str, float] = field(default_factory=dict)
     skipped_slots: tuple[int, ...] = ()
     updated_slots: tuple[int, ...] = ()
-    # Global top-k assignments before EP dispatch, in QuantileRouter module order.
+    # Global top-k assignments before EP dispatch, in balanced router order.
     expert_counts: Tensor | None = None
 
     @classmethod

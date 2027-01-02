@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 from torch import Tensor, nn
 
+from loom.expert_balance import align_expert_mask
 from loom.kernels.residual.attention import residual_attention
 from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
@@ -196,6 +197,7 @@ class KimiK3(RoutedModel):
         self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
         layout = layout.contiguous()
+        align_expert_mask(layout)
         x = layout.inject(self.embed_tokens(layout.to_contiguous(input_ids)), images)
         return layout.restore(self._decode(x, layout))
 

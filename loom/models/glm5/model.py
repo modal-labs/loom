@@ -9,6 +9,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.expert_balance import align_expert_mask
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.moe.routing.router import router_projection
 from loom.layers.head import head_flops
@@ -214,15 +215,11 @@ class Glm5(RoutedModel):
         return cast(Sequence[Layer], self.backbone.layers)
 
     def full_finetuning_exclusions(self) -> set[nn.Parameter]:
-        # These affect only discrete top-k IDs. The mixture scores still
-        # differentiate through the router projection.
-        excluded: set[nn.Parameter] = set()
+        excluded = super().full_finetuning_exclusions()
         for layer in self.decoder_layers():
             attn = layer.self_attn
             if isinstance(attn, MLA) and attn.indexer is not None:
                 excluded.update(attn.indexer.parameters())
-            if isinstance(layer.mlp, MoE):
-                excluded.add(layer.mlp.gate.e_score_correction_bias)
         return excluded
 
     def configure_training(self, config: TrainingConfig) -> None:
@@ -244,6 +241,7 @@ class Glm5(RoutedModel):
     ) -> Tensor:
         if self.config.linear_attn_config:
             layout = layout.contiguous()
+            align_expert_mask(layout)
         x = self.backbone.embed_tokens(layout.to_contiguous(input_ids))
         rotary = None
         if images is not None:

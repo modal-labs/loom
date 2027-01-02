@@ -30,6 +30,7 @@ from .engine import (
 )
 
 if TYPE_CHECKING:
+    from .expert_balance import ExpertBalance
     from .train import Trainer
 
 
@@ -59,6 +60,7 @@ def sft_step(trainer: Trainer, microbatches: Sequence[Microbatch]) -> StepResult
             microbatches,
             head_chunk_size=trainer.head_chunk_size,
             context_group=trainer.context_group,
+            balance=trainer._expert_balance,
         )
     finally:
         # A failed step must not block the next one with its own gradients.
@@ -150,6 +152,7 @@ def train_step(
     *,
     head_chunk_size: int | None = None,
     context_group: dist.ProcessGroup | None = None,
+    balance: ExpertBalance | None = None,
     phase_observer: Callable[[str], AbstractContextManager] | None = None,
 ) -> StepResult:
     """Accumulate one gradient per valid target and take one optimizer step.
@@ -224,12 +227,17 @@ def train_step(
             nullcontext() if last else _accumulate_gradients(model),
             _moe_replay(model, microbatches[i].sr_seed),
         ):
-            with measure("forward"):
+            with (
+                measure("forward"),
+                balance.collect_batch(batch) if balance else nullcontext(),
+            ):
                 loss, value = _sft_objective(
                     model, _lora_batch(batch, routing), head_chunk_size, scale
                 )
             with measure("backward"):
                 loss.backward()
+                if balance is not None:
+                    balance.accumulate()
         # Release AccumulateGrad before the next forward. The shared expert
         # projections switch streams when crossing the graph size limit.
         del loss
@@ -254,7 +262,8 @@ def train_step(
         grad_norm = norm.item() if norm is not None else 0.0
         if not math.isfinite(grad_norm):
             raise FloatingPointError("Nonfinite gradients in standalone training step")
-        optimizer.step()
+        with balance.update(group) if balance else nullcontext():
+            optimizer.step()
     clock.sync()
     total_ms = (perf_counter() - start) * 1000
     # Metric-only collectives and host logging belong outside the step timing.

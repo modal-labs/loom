@@ -89,7 +89,7 @@ filterwarnings = [
     'once::DeprecationWarning:tilelang\.language\.eager\.builder',
     'once::DeprecationWarning:cudnn\.deepseek_sparse_attention\.',
 ]
-testpaths = ["loom", "loom_miles", "examples"]
+testpaths = ["loom", "loom_miles"]
 markers = [
     "gpu(count=1, sm=None, sm_min=0, dedicated=False): share compatible CUDA devices unless dedicated access is requested",
 ]

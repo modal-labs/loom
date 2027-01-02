@@ -6,12 +6,13 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import replace
 from fnmatch import fnmatchcase
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, override
 
 import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
+from loom.expert_balance import BalanceableRouter, balanceable_routers, record_experts
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
@@ -97,27 +98,53 @@ class GatedMLP(nn.Module):
         )
 
 
-class SigmoidRouter(nn.Module):
+class SigmoidRouter(nn.Module, BalanceableRouter):
     """Select experts with a correction bias, then normalize the unbiased scores."""
 
     def __init__(
-        self, hidden: int, experts: int, top_k: int, scale: float = 1.0
+        self,
+        hidden: int,
+        experts: int,
+        top_k: int,
+        scale: float = 1.0,
+        *,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
     ) -> None:
         super().__init__()
-        self.weight = nn.Parameter(torch.empty(experts, hidden))
+        if hidden <= 0 or not 1 <= top_k <= experts:
+            raise ValueError("Expected positive hidden size and 1 <= top_k <= experts")
+        self.weight = nn.Parameter(
+            torch.empty(experts, hidden, device=device, dtype=dtype)
+        )
+        nn.init.normal_(self.weight, std=hidden**-0.5)
         self.e_score_correction_bias = nn.Parameter(
-            torch.empty(experts, dtype=torch.float32)
+            torch.zeros(experts, dtype=torch.float32, device=device),
+            requires_grad=False,
         )
         self.top_k = top_k
         self.scale = scale
+
+    @property
+    @override
+    def balance_is_trainable(self) -> bool:
+        return self.weight.requires_grad
+
+    @property
+    @override
+    def balance_selection_bias(self) -> nn.Parameter:
+        return self.e_score_correction_bias
 
     def forward(
         self, rows: Tensor, routes: LayerRouting | None = None
     ) -> tuple[Tensor, Tensor]:
         cached = routes.experts if routes is not None else None
-        chosen, ids = sigmoid_topk(
+        result = sigmoid_topk(
             rows, self.weight, self.e_score_correction_bias, self.top_k, cached
         )
+        chosen, ids = result.chosen, result.ids
+        if self.training:
+            record_experts(self, result.scores, ids)
         if routes is not None and cached is None:
             # Cache only the top-k probabilities and IDs, never full scores.
             routes.experts = (chosen.detach(), ids)
@@ -446,6 +473,10 @@ class RoutedModel(Model):
     _save_preactivation: DType | None = None
     _checkpointed_fp4 = False
     _top_k: int
+
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        # The selection bias never participates in gradient descent.
+        return {r.balance_selection_bias for r in balanceable_routers(self)}
 
     def _forward_context(
         self,

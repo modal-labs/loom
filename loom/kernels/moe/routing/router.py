@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import triton
 import triton.language as tl
@@ -85,12 +87,12 @@ def _router_topk(
         score = (logits if BIAS_ON_LOGITS else p) + tl.load(
             bias + expert, expert < EXPERTS, 0.0
         )
-        # The correction may make scores negative. Map to unsigned sort keys.
-        bits = score.to(tl.uint32, bitcast=True)
-        code = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
-        code = tl.where(expert < EXPERTS, code, 0).to(tl.uint32)
     else:
-        code = p.to(tl.uint32, bitcast=True)
+        score = p
+    # Precomputed and fused scores can both be negative. Rank padding last.
+    bits = score.to(tl.uint32, bitcast=True)
+    code = bits ^ tl.where(bits >> 31 != 0, 0xFFFFFFFF, 0x80000000).to(tl.uint32)
+    code = tl.where(expert < EXPERTS, code, 0).to(tl.uint32)
     top = tl.topk(code, PAD_K)
     cutoff = tl.max(tl.where(tl.arange(0, PAD_K) == K - 1, top, 0), 0)
     # CUDA topk compacts strict winners first, then fills the remaining
@@ -105,6 +107,42 @@ def _router_topk(
     tl.store(indices + dest, expert, valid)
     if chosen is not None:
         tl.store(chosen + dest, p, valid)
+
+
+def _can_use_topk(x: Tensor, experts: int, k: int) -> bool:
+    return x.is_cuda and x.numel() > 0 and 1 <= k <= 16 and k <= experts <= 1024
+
+
+def _select_ids(
+    values: Tensor,
+    k: int,
+    bias: Tensor | None = None,
+    chosen: Tensor | None = None,
+    bias_on_logits: bool = False,
+) -> Tensor:
+    assert values.dtype == torch.float32 and values.is_contiguous()
+    rows, experts = values.shape
+    ids = values.new_empty((rows, k), dtype=torch.int64)
+    _router_topk[(rows,)](
+        values,
+        bias,
+        chosen,
+        ids,
+        experts,
+        next_power_of_2(experts),
+        k,
+        next_power_of_2(k),
+        bias_on_logits,
+        num_warps=1 if experts <= 256 else 4,
+    )
+    return ids
+
+
+def topk_ids(scores: Tensor, k: int) -> Tensor:
+    """Select IDs in CUDA topk's unsorted order from contiguous FP32 scores."""
+    if scores.ndim == 2 and _can_use_topk(scores, scores.size(1), k):
+        return _select_ids(scores, k)
+    return scores.topk(k, sorted=False).indices
 
 
 @triton.jit
@@ -209,21 +247,8 @@ class _SigmoidTopK(Function):
             # Match the uncached router on the first forward and reuse its
             # discrete choices for checkpoint recomputation.
             logits = router_projection(x, weight)
-            rows, experts = logits.shape
-            probs = logits.new_empty((rows, k))
-            ids = logits.new_empty((rows, k), dtype=torch.int64)
-            _router_topk[(rows,)](
-                logits,
-                bias,
-                probs,
-                ids,
-                experts,
-                next_power_of_2(experts),
-                k,
-                next_power_of_2(k),
-                bias_on_logits,
-                num_warps=1 if experts <= 256 else 4,
-            )
+            probs = logits.new_empty((len(logits), k))
+            ids = _select_ids(logits, k, bias, probs, bias_on_logits)
         else:
             # Autograd attaches the replay node to the returned tensor. Keep
             # the checkpoint cache detached, including on repeated backwards.
@@ -256,6 +281,15 @@ class _SigmoidTopK(Function):
         return dx, None, None, None, None, None
 
 
+@dataclass(frozen=True, slots=True)
+class SigmoidTopKResult:
+    """Chosen probabilities and IDs, plus detached corrected scores when available."""
+
+    chosen: Tensor
+    ids: Tensor
+    scores: Tensor | None = None
+
+
 def sigmoid_topk(
     x: Tensor,
     weight: Tensor,
@@ -264,27 +298,25 @@ def sigmoid_topk(
     cached: tuple[Tensor, Tensor] | None = None,
     *,
     bias_on_logits: bool = False,
-) -> tuple[Tensor, Tensor]:
+) -> SigmoidTopKResult:
     """Return selected sigmoid probabilities and IDs for a bias-corrected router."""
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
         raise ValueError("Expected router input [T,H], weights [E,H] and bias [E]")
     if (
-        x.is_cuda
-        and x.numel()
+        _can_use_topk(x, weight.size(0), k)
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.is_contiguous()
         and not weight.requires_grad
         and bias.is_contiguous()
         and bias.dtype == torch.float32
-        and 1 <= k <= 16
-        and k <= weight.size(0) <= 1024
     ):
-        return _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
+        chosen, ids = _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
+        return SigmoidTopKResult(chosen, ids)
     logits = router_projection(x, weight)
-    scores = logits.sigmoid()
+    probs = logits.sigmoid()
     if cached is None:
-        keys = logits if bias_on_logits else scores
-        ids = (keys.detach() + bias.detach()).topk(k, sorted=False).indices
+        scores = (logits if bias_on_logits else probs).detach() + bias.detach()
+        ids = topk_ids(scores, k)
     else:
-        ids = cached[1]
-    return gather_scores(scores, ids), ids
+        scores, ids = None, cached[1]
+    return SigmoidTopKResult(gather_scores(probs, ids), ids, scores)
