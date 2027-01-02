@@ -18,8 +18,7 @@ from transformers import Qwen3Config
 
 from loom.expert_balance import ExpertBalanceConfig
 from loom.flops import FlopBatch, FlopCount
-from loom.layers import SigmoidRouter
-from loom.models.moe import ExpertBank, RoutedModel
+from loom.models.moe import ExpertBank, RoutedModel, SigmoidRouter
 from loom.models.qwen3.model import Qwen3
 from loom.optimizer import MuonAdamWConfig
 from loom.train import training_device

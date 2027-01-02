@@ -16,13 +16,22 @@ from loom import LoRAConfig, Microbatch, Parallelism, Trainer, TrainingConfig
 from loom._sft import sft_step, warmup
 from loom._testing import build_test_gpt_oss, run_cpu_workers
 from loom.engine import PackedDocuments
-from loom.expert_balance import ExpertBalance, ExpertBalanceConfig
-from loom.layers import SigmoidRouter
+from loom.expert_balance import (
+    _BINS,
+    ExpertBalance,
+    ExpertBalanceConfig,
+    _compiled_bins,
+    _histogram_bins,
+    _range,
+)
+from loom.fsdp import local_parameters
 from loom.layers.kda import KDA
 from loom.models._testing import process_group
 from loom.models.glm5.checkpoint import PRESETS
 from loom.models.glm5.model import Glm5
-from loom.models.moe import LayerRouting
+from loom.models.inkling2.checkpoint import Inkling2Config
+from loom.models.inkling2.moe import _Gate
+from loom.models.moe import LayerRouting, SigmoidRouter
 from loom.train import ActivationCheckpointing
 from loom.training_state import TrainingState
 
@@ -86,6 +95,61 @@ def test_collect_preserves_ties_gradients_and_replay(device: str) -> None:
         assert torch.equal(weights, expected)
         actual = torch.autograd.grad(weights[:, 0].sum(), inputs)
         torch.testing.assert_close(actual, gradients, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+def test_compiled_bins_match_eager_at_boundaries() -> None:
+    bias = torch.linspace(-0.1, 0.1, 32, device="cuda")
+    low, width = _range(bias)
+    cutoff = bias.new_full((_BINS, 1), 0.5)
+    edges = cutoff - low - torch.arange(_BINS, device="cuda")[:, None] * width
+    # Cover each edge and the adjacent representable scores on either side.
+    scores = edges.expand(-1, len(bias)).contiguous()
+    for direction in (-torch.inf, torch.inf):
+        adjacent = torch.nextafter(scores, torch.full_like(scores, direction))
+        values = torch.cat((scores, adjacent))
+        thresholds = cutoff.repeat(2, 1)
+        assert torch.equal(
+            _compiled_bins(bias, values, thresholds),
+            _histogram_bins(bias, values, thresholds),
+        )
+
+
+def test_trainable_inkling_gate() -> None:
+    config = Inkling2Config(
+        hidden_size=4,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        intermediate_size=8,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+    )
+    gate = _Gate(config)
+    assert set(gate.state_dict()) == {"weight", "bias"}
+    assert not gate.weight.requires_grad
+    gate.weight.copy_(torch.eye(4)).requires_grad_()
+    gate.bias[2] = 0.5
+    assert gate.bias in local_parameters(gate, Parallelism(num_gpus=2, fsdp=2))
+    balance = ExpertBalance.for_model(gate, _QUANTILE)
+    assert balance is not None
+    rows = torch.tensor([[[1.0, 0.5, -1.0, 0.0], [0.0, 0.0, 0.0, 0.0]]])
+    expected = gate(rows)
+    with balance.collect(None), torch.autocast("cpu", dtype=torch.bfloat16):
+        ids, weights = gate(rows)
+    torch.testing.assert_close((ids, weights), expected, rtol=0, atol=0)
+    assert weights.dtype == torch.float32
+    chosen = rows.sigmoid().gather(-1, ids)
+    torch.testing.assert_close(
+        weights, config.route_scale * chosen / chosen.sum(-1, keepdim=True)
+    )
+    weights[..., 0].sum().backward()
+    assert gate.weight.grad is not None and gate.weight.grad.any()
+    balance.accumulate()
+    update = balance.prepare(None)
+    assert torch.equal(update.counts[0], torch.bincount(ids.flatten(), minlength=4))
+    assert not torch.equal(update.biases[0], gate.bias)
+    update.apply()
+    assert torch.equal(gate.bias, update.biases[0])
 
 
 def test_discover_only_trainable_routers() -> None:
@@ -256,7 +320,7 @@ def test_reject_unsupported_or_adapter_training() -> None:
     config = TrainingConfig(expert_balance=_DAMPED)
     for unsupported, reason in (
         (model, "LoRA"),
-        (build_test_gpt_oss(), "SigmoidRouter"),
+        (build_test_gpt_oss(), "BalanceableRouter"),
     ):
         with pytest.raises(ValueError, match=reason), Trainer(unsupported, config):
             pass

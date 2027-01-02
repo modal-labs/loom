@@ -2,26 +2,44 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Protocol, Self, runtime_checkable
 
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
-from .layers.router import SigmoidRouter
-
 if TYPE_CHECKING:
     from .layers.context import TokenLayout
 
 
+@runtime_checkable
+class BalanceableRouter(Protocol):
+    """Select experts by adding a bias to probabilities in [0, 1].
+
+    During training, pass expert_observer(self) to biased_topk to report
+    the raw probabilities, cutoff and selected IDs from the same forward.
+    """
+
+    top_k: int
+
+    # Runtime protocol checks cannot see nn.Module parameters through __getattr__.
+    @property
+    def router_weight(self) -> nn.Parameter: ...
+
+    @property
+    def selection_bias(self) -> nn.Parameter:
+        """The frozen FP32 bias used only to choose experts."""
+        ...
+
+
 @dataclass(frozen=True, kw_only=True)
 class ExpertBalanceConfig:
-    """Expert load balancing for trainable sigmoid routers."""
+    """Expert load balancing for trainable routers with a selection bias."""
 
     gain: float
 
@@ -46,7 +64,7 @@ _active: ContextVar[tuple[ExpertBalance, Tensor | None] | None] = ContextVar(
 
 
 def expert_observer(
-    router: SigmoidRouter,
+    router: BalanceableRouter,
 ) -> Callable[[Tensor, Tensor, Tensor], None] | None:
     active = _active.get()
     if active is None:
@@ -73,16 +91,31 @@ def _range(bias: Tensor) -> tuple[Tensor, Tensor]:
     return low, (bias.amax(-1, keepdim=True) + 1 - low) / _BINS
 
 
+def _histogram_bins(bias: Tensor, scores: Tensor, cutoff: Tensor) -> Tensor:
+    # Histogram the bias each expert would need to beat the (k+1)st score.
+    low, width = _range(bias)
+    return (cutoff - scores).sub_(low).div_(width).int().clamp_(0, _BINS - 1)
+
+
+# Approximate division can move a value across a bin boundary.
+_compiled_bins = torch.compile(
+    _histogram_bins,
+    fullgraph=True,
+    dynamic=True,
+    options={"eager_numerics.division_rounding": True},
+)
+
+
 @dataclass
 class _BalanceUpdate:
-    routers: list[SigmoidRouter]
+    routers: Sequence[BalanceableRouter]
     biases: Tensor
     counts: Tensor
 
     @torch.no_grad()
     def apply(self) -> None:
         for router, bias in zip(self.routers, self.biases, strict=True):
-            router.e_score_correction_bias.copy_(bias)
+            router.selection_bias.copy_(bias)
 
 
 class ExpertBalance:
@@ -92,7 +125,7 @@ class ExpertBalance:
     def for_model(
         cls, model: nn.Module, config: ExpertBalanceConfig | None
     ) -> Self | None:
-        """Share one accumulator across the model's trainable sigmoid routers."""
+        """Share one accumulator across all trainable BalanceableRouter modules."""
         if config is None:
             return None
         from .optimizer.accumulation import full_fine_tuning
@@ -104,33 +137,32 @@ class ExpertBalance:
         routers = [
             m
             for m in model.modules()
-            if isinstance(m, SigmoidRouter) and m.weight.requires_grad
+            if isinstance(m, BalanceableRouter) and m.router_weight.requires_grad
         ]
         return cls(routers, config)
 
     def __init__(
-        self, routers: list[SigmoidRouter], config: ExpertBalanceConfig
+        self, routers: Sequence[BalanceableRouter], config: ExpertBalanceConfig
     ) -> None:
         if not routers:
             raise ValueError(
-                "Expert balancing requires at least one trainable SigmoidRouter"
+                "Expert balancing requires at least one trainable BalanceableRouter"
             )
         self._routers = routers
         self._index = {r: i for i, r in enumerate(routers)}
-        experts = routers[0].e_score_correction_bias.numel()
-        if any(r.e_score_correction_bias.numel() != experts for r in routers):
+        experts = routers[0].selection_bias.numel()
+        if any(r.selection_bias.numel() != experts for r in routers):
             raise ValueError(
                 "Expert balancing requires the same expert count in each router"
             )
         if any(not 1 < r.top_k < experts for r in routers):
             raise ValueError("Expert balancing requires 1 < top_k < experts")
         if any(
-            r.e_score_correction_bias.requires_grad
-            or r.e_score_correction_bias.dtype != torch.float32
+            r.selection_bias.requires_grad or r.selection_bias.dtype != torch.float32
             for r in routers
         ):
             raise ValueError("Expert balancing requires a frozen FP32 correction bias")
-        device = routers[0].e_score_correction_bias.device
+        device = routers[0].selection_bias.device
         self._k = torch.tensor([r.top_k for r in routers], device=device)
         self._gain = config.gain
         # Per layer, pack the input count followed by each expert's
@@ -167,7 +199,7 @@ class ExpertBalance:
     @torch.no_grad()
     def _record(
         self,
-        router: SigmoidRouter,
+        router: BalanceableRouter,
         scores: Tensor,
         cutoff: Tensor,
         ids: Tensor,
@@ -175,10 +207,8 @@ class ExpertBalance:
     ) -> None:
         layer = self._index[router]
         stats = self._stats[layer]
-        # The (k+1)st corrected score is the boundary a candidate must beat.
-        # Histogram the bias required to reach it for every expert and token.
-        low, width = _range(router.e_score_correction_bias)
-        bins = (cutoff - scores).sub_(low).div_(width).int().clamp_(0, _BINS - 1)
+        bin_indices = _compiled_bins if scores.is_cuda else _histogram_bins
+        bins = bin_indices(router.selection_bias, scores, cutoff)
         valid = self._one if mask is None else mask
         self._pending[layer, 0].add_(len(scores) if mask is None else mask.sum())
         stats[:, :-1].scatter_add_(1, bins.T, valid.expand_as(bins.T))
@@ -204,7 +234,7 @@ class ExpertBalance:
                 "Router histograms or assignments disagree with token counts"
             )
 
-        bias = torch.stack([r.e_score_correction_bias for r in self._routers])
+        bias = torch.stack([r.selection_bias for r in self._routers])
         low, width = _range(bias)
         # Interpolate within the bin containing the k/E quantile. Only
         # relative biases matter, so keep the new estimate centered.

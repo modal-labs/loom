@@ -8,7 +8,9 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.expert_balance import expert_observer
 from loom.kernels.autograd import Function, FunctionCtx
+from loom.kernels.moe.routing.router import biased_topk
 from loom.layers.moe_config import MoEActivation
 
 from ..moe import ExpertBank
@@ -45,7 +47,7 @@ class _RouterProjection(Function):
 class _Gate(nn.Module):
     def __init__(self, config: Inkling2Config) -> None:
         super().__init__()
-        self.topk = config.num_experts_per_tok
+        self.top_k = config.num_experts_per_tok
         self.scale = config.route_scale
         self.weight = nn.Parameter(
             torch.zeros(config.n_routed_experts, config.hidden_size),
@@ -55,6 +57,14 @@ class _Gate(nn.Module):
             torch.zeros(config.n_routed_experts, dtype=torch.float32),
             requires_grad=False,
         )
+
+    @property
+    def router_weight(self) -> nn.Parameter:
+        return self.weight
+
+    @property
+    def selection_bias(self) -> nn.Parameter:
+        return self.bias
 
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
         # Load-balancing bias affects selection only. Keep the score gradient
@@ -69,7 +79,8 @@ class _Gate(nn.Module):
                 scores = _RouterProjection.apply(x, self.weight).sigmoid()
             else:
                 scores = F.linear(x.float(), self.weight.float()).sigmoid()
-        ids = (scores + self.bias).topk(self.topk, sorted=False).indices
+        observe = expert_observer(self) if self.training else None
+        ids = biased_topk(scores, self.bias, self.top_k, observe)
         selected = scores.gather(-1, ids)
         weights = selected / (selected.sum(-1, keepdim=True) + 1e-20)
         return ids, weights * self.scale

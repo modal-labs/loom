@@ -258,6 +258,31 @@ class _SigmoidTopK(Function):
         return dx, None, None, None, None, None
 
 
+def biased_topk(
+    scores: Tensor,
+    bias: Tensor,
+    k: int,
+    observe: Callable[[Tensor, Tensor, Tensor], None] | None = None,
+    *,
+    logits: Tensor | None = None,
+) -> Tensor:
+    """Select by corrected score and optionally report the best rejected score."""
+    keys = scores if logits is None else logits
+    corrected = keys.detach() + bias.detach()
+    ids = corrected.topk(k, sorted=False).indices
+    if observe is not None:
+        # Keep the exact same top-k order and tie breaking as an unobserved
+        # forward. The best unselected score is the (k+1)st.
+        cutoff = corrected.scatter_(-1, ids, -torch.inf).amax(-1, keepdim=True)
+        del corrected
+        observe(
+            scores.detach().reshape(-1, scores.size(-1)),
+            cutoff.reshape(-1, 1),
+            ids.reshape(-1, k),
+        )
+    return ids
+
+
 def sigmoid_topk(
     x: Tensor,
     weight: Tensor,
@@ -287,15 +312,9 @@ def sigmoid_topk(
     logits = router_projection(x, weight)
     scores = logits.sigmoid()
     if cached is None:
-        keys = logits if bias_on_logits else scores
-        corrected = keys.detach() + bias.detach()
-        ids = corrected.topk(k, sorted=False).indices
-        if observe is not None:
-            # The best unselected score is the (k+1)st. Keep the exact same
-            # top-k order and tie breaking as an unobserved forward.
-            cutoff = corrected.scatter_(1, ids, -torch.inf).amax(1, keepdim=True)
-            del corrected
-            observe(scores.detach(), cutoff, ids)
+        ids = biased_topk(
+            scores, bias, k, observe, logits=logits if bias_on_logits else None
+        )
     else:
         ids = cached[1]
     return gather_scores(scores, ids), ids

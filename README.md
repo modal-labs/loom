@@ -320,7 +320,7 @@ uv run python -m examples.pretrain
 uv run torchrun --standalone --nproc-per-node=2 -m examples.pretrain --ep 2
 ```
 
-To enable expert load balancing for a model with trainable [`SigmoidRouter`](loom/layers/router.py) layers, set [`expert_balance`](loom/expert_balance.py) in `TrainingConfig`.
+To enable expert load balancing for trainable routers that implement [`BalanceableRouter`](loom/expert_balance.py), set `expert_balance` in `TrainingConfig`.
 
 ```python
 from loom import TrainingConfig
@@ -329,7 +329,7 @@ from loom.expert_balance import ExpertBalanceConfig
 config = TrainingConfig(expert_balance=ExpertBalanceConfig.quantile_balancing(gain=0.5))
 ```
 
-During full training, `trainer.forward_backward()` collects routing statistics. Masked prompts count toward load, and padding is excluded. After a successful update, `trainer.optim_step()` moves each bias toward the estimated threshold for selecting that expert on `top_k / experts` of inputs. The `expert_counts` metric reports global assignments before dispatch, one row per router.
+During full training, `trainer.forward_backward()` collects routing statistics. Masked prompts count toward load, and padding is excluded. After a successful update, `trainer.optim_step()` moves each bias toward the estimated threshold with Quantile Balancing (QB). The `expert_counts` metric reports global assignments before dispatch, one row per router.
 
 ## Testing
 
