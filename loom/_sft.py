@@ -60,7 +60,7 @@ def sft_step(trainer: Trainer, microbatches: Sequence[Microbatch]) -> StepResult
             microbatches,
             head_chunk_size=trainer.head_chunk_size,
             context_group=trainer.context_group,
-            expert_balance=trainer._expert_balance,
+            balance=trainer._expert_balance,
         )
     finally:
         # A failed step must not block the next one with its own gradients.
@@ -152,7 +152,7 @@ def train_step(
     *,
     head_chunk_size: int | None = None,
     context_group: dist.ProcessGroup | None = None,
-    expert_balance: ExpertBalance | None = None,
+    balance: ExpertBalance | None = None,
     phase_observer: Callable[[str], AbstractContextManager] | None = None,
 ) -> StepResult:
     """Accumulate one gradient per valid target and take one optimizer step.
@@ -229,17 +229,15 @@ def train_step(
         ):
             with (
                 measure("forward"),
-                expert_balance.collect_batch(batch)
-                if expert_balance is not None
-                else nullcontext(),
+                balance.collect_batch(batch) if balance else nullcontext(),
             ):
                 loss, value = _sft_objective(
                     model, _lora_batch(batch, routing), head_chunk_size, scale
                 )
             with measure("backward"):
                 loss.backward()
-                if expert_balance is not None:
-                    expert_balance.accumulate()
+                if balance is not None:
+                    balance.accumulate()
         # Release AccumulateGrad before the next forward. The shared expert
         # projections switch streams when crossing the graph size limit.
         del loss
@@ -264,10 +262,8 @@ def train_step(
         grad_norm = norm.item() if norm is not None else 0.0
         if not math.isfinite(grad_norm):
             raise FloatingPointError("Nonfinite gradients in standalone training step")
-        update = expert_balance.prepare(group) if expert_balance is not None else None
-        optimizer.step()
-        if update is not None:
-            update.apply()
+        with balance.update(group) if balance else nullcontext():
+            optimizer.step()
     clock.sync()
     total_ms = (perf_counter() - start) * 1000
     # Metric-only collectives and host logging belong outside the step timing.

@@ -263,12 +263,9 @@ def biased_topk(
     bias: Tensor,
     k: int,
     observe: Callable[[Tensor, Tensor, Tensor], None] | None = None,
-    *,
-    logits: Tensor | None = None,
 ) -> Tensor:
     """Select by corrected score and optionally report the best rejected score."""
-    keys = scores if logits is None else logits
-    corrected = keys.detach() + bias.detach()
+    corrected = scores.detach() + bias.detach()
     ids = corrected.topk(k, sorted=False).indices
     if observe is not None:
         # Keep the exact same top-k order and tie breaking as an unobserved
@@ -311,10 +308,6 @@ def sigmoid_topk(
         return _SigmoidTopK.apply(x, weight, bias, k, cached, bias_on_logits)
     logits = router_projection(x, weight)
     scores = logits.sigmoid()
-    if cached is None:
-        ids = biased_topk(
-            scores, bias, k, observe, logits=logits if bias_on_logits else None
-        )
-    else:
-        ids = cached[1]
+    keys = logits if bias_on_logits else scores
+    ids = cached[1] if cached is not None else biased_topk(keys, bias, k, observe)
     return gather_scores(scores, ids), ids

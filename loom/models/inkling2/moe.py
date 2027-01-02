@@ -59,11 +59,11 @@ class _Gate(nn.Module):
         )
 
     @property
-    def router_weight(self) -> nn.Parameter:
-        return self.weight
+    def balance_is_trainable(self) -> bool:
+        return self.weight.requires_grad
 
     @property
-    def selection_bias(self) -> nn.Parameter:
+    def balance_selection_bias(self) -> nn.Parameter:
         return self.bias
 
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:

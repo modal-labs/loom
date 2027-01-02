@@ -740,15 +740,12 @@ class Trainer:
             if active and scaled:
                 _step_by_scale(optimizer, scaled)
             elif active:
-                update = (
-                    self._expert_balance.prepare(self._group)
-                    if self._expert_balance
-                    else None
-                )
-                optimizer.step()
-                if update is not None:
-                    update.apply()
-                    metrics.expert_counts = update.counts
+                balance = self._expert_balance
+                with (
+                    balance.update(self._group) if balance else nullcontext() as counts
+                ):
+                    optimizer.step()
+                metrics.expert_counts = counts
         finally:
             # A nonfinite norm can abort before step consumes the scale.
             optimizer.gradient_multiplier = None

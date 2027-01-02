@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -27,14 +27,15 @@ class BalanceableRouter(Protocol):
 
     top_k: int
 
-    # Runtime protocol checks cannot see nn.Module parameters through __getattr__.
     @property
-    def router_weight(self) -> nn.Parameter: ...
+    def balance_is_trainable(self) -> bool: ...
 
     @property
-    def selection_bias(self) -> nn.Parameter:
-        """The frozen FP32 bias used only to choose experts."""
-        ...
+    def balance_selection_bias(self) -> nn.Parameter: ...
+
+
+def balanceable_routers(model: nn.Module) -> Iterator[BalanceableRouter]:
+    return (m for m in model.modules() if isinstance(m, BalanceableRouter))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -106,18 +107,6 @@ _compiled_bins = torch.compile(
 )
 
 
-@dataclass
-class _BalanceUpdate:
-    routers: Sequence[BalanceableRouter]
-    biases: Tensor
-    counts: Tensor
-
-    @torch.no_grad()
-    def apply(self) -> None:
-        for router, bias in zip(self.routers, self.biases, strict=True):
-            router.selection_bias.copy_(bias)
-
-
 class ExpertBalance:
     """Pool pre-dispatch assignments over all token owners at the step boundary."""
 
@@ -134,44 +123,34 @@ class ExpertBalance:
             raise ValueError(
                 "Expert balancing cannot update shared biases during LoRA training"
             )
-        routers = [
-            m
-            for m in model.modules()
-            if isinstance(m, BalanceableRouter) and m.router_weight.requires_grad
-        ]
+        routers = [r for r in balanceable_routers(model) if r.balance_is_trainable]
         return cls(routers, config)
 
     def __init__(
         self, routers: Sequence[BalanceableRouter], config: ExpertBalanceConfig
     ) -> None:
         if not routers:
-            raise ValueError(
-                "Expert balancing requires at least one trainable BalanceableRouter"
-            )
+            raise ValueError("Expert balancing requires a trainable BalanceableRouter")
+        experts = routers[0].balance_selection_bias.numel()
+        for router in routers:
+            bias = router.balance_selection_bias
+            if bias.shape != (experts,):
+                raise ValueError("All routers must have the same number of experts")
+            if bias.requires_grad or bias.dtype != torch.float32:
+                raise ValueError("Expected a frozen FP32 selection bias")
+            if not 1 < router.top_k < experts:
+                raise ValueError("Expert balancing requires 1 < top_k < experts")
         self._routers = routers
         self._index = {r: i for i, r in enumerate(routers)}
-        experts = routers[0].selection_bias.numel()
-        if any(r.selection_bias.numel() != experts for r in routers):
-            raise ValueError(
-                "Expert balancing requires the same expert count in each router"
-            )
-        if any(not 1 < r.top_k < experts for r in routers):
-            raise ValueError("Expert balancing requires 1 < top_k < experts")
-        if any(
-            r.selection_bias.requires_grad or r.selection_bias.dtype != torch.float32
-            for r in routers
-        ):
-            raise ValueError("Expert balancing requires a frozen FP32 correction bias")
-        device = routers[0].selection_bias.device
+        device = routers[0].balance_selection_bias.device
         self._k = torch.tensor([r.top_k for r in routers], device=device)
         self._gain = config.gain
-        # Per layer, pack the input count followed by each expert's
-        # histogram and assignment count. One collective covers all layers.
+        # One collective covers every layer. Each expert's last bin holds
+        # its assignment count, the rest form its threshold histogram.
         self._total = torch.zeros(
-            len(routers), 1 + experts * (_BINS + 1), dtype=torch.int32, device=device
+            len(routers), experts, _BINS + 1, dtype=torch.int32, device=device
         )
         self._pending = torch.empty_like(self._total)
-        self._stats = self._pending[:, 1:].view(len(routers), experts, _BINS + 1)
         self._one = self._total.new_ones(1)
 
     def collect_batch(self, batch: dict) -> AbstractContextManager[None]:
@@ -205,12 +184,10 @@ class ExpertBalance:
         ids: Tensor,
         mask: Tensor | None,
     ) -> None:
-        layer = self._index[router]
-        stats = self._stats[layer]
+        stats = self._pending[self._index[router]]
         bin_indices = _compiled_bins if scores.is_cuda else _histogram_bins
-        bins = bin_indices(router.selection_bias, scores, cutoff)
+        bins = bin_indices(router.balance_selection_bias, scores, cutoff)
         valid = self._one if mask is None else mask
-        self._pending[layer, 0].add_(len(scores) if mask is None else mask.sum())
         stats[:, :-1].scatter_add_(1, bins.T, valid.expand_as(bins.T))
         stats[:, -1].scatter_add_(
             0, ids.flatten(), valid[:, None].expand_as(ids).flatten()
@@ -219,22 +196,18 @@ class ExpertBalance:
     def clear(self) -> None:
         self._total.zero_()
 
-    @torch.no_grad()
-    def prepare(self, group: dist.ProcessGroup | None) -> _BalanceUpdate:
-        """Reduce once per step. Trainer clears the totals even if the step fails."""
-        if group is not None:
-            dist.all_reduce(self._total, group=group)
-        tokens = self._total[:, 0]
-        stats = self._total[:, 1:].view_as(self._stats)
-        hist, counts = stats[:, :, :-1], stats[:, :, -1].contiguous()
+    def _estimate(self) -> tuple[Tensor, Tensor]:
+        hist, counts = self._total[..., :-1], self._total[..., -1].contiguous()
         cdf = hist.cumsum(-1, dtype=torch.int32)
+        # Every real input contributes one histogram entry to every expert.
+        tokens = cdf[:, 0, -1]
         valid = (cdf[:, :, -1] == tokens[:, None]).all()
         if not (valid & (counts.sum(-1) == tokens * self._k).all()):
             raise RuntimeError(
                 "Router histograms or assignments disagree with token counts"
             )
 
-        bias = torch.stack([r.selection_bias for r in self._routers])
+        bias = torch.stack([r.balance_selection_bias for r in self._routers])
         low, width = _range(bias)
         # Interpolate within the bin containing the k/E quantile. Only
         # relative biases matter, so keep the new estimate centered.
@@ -246,4 +219,14 @@ class ExpertBalance:
         estimate = low + width * (index + fraction).squeeze(-1)
         estimate -= estimate.mean(-1, keepdim=True)
         gain = (tokens > 0).float().mul_(self._gain)
-        return _BalanceUpdate(self._routers, bias.lerp(estimate, gain[:, None]), counts)
+        return bias.lerp(estimate, gain[:, None]), counts
+
+    @contextmanager
+    def update(self, group: dist.ProcessGroup | None) -> Generator[Tensor]:
+        """Validate counts before optimizer.step() and commit only on success."""
+        if group is not None:
+            dist.all_reduce(self._total, group=group)
+        updated, counts = self._estimate()
+        yield counts
+        for router, value in zip(self._routers, updated, strict=True):
+            router.balance_selection_bias.copy_(value)

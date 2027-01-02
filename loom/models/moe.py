@@ -12,7 +12,7 @@ import torch
 from torch import Tensor, nn
 
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
-from loom.expert_balance import BalanceableRouter, expert_observer
+from loom.expert_balance import balanceable_routers, expert_observer
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
 from loom.kernels.moe.routing.router import sigmoid_topk
@@ -126,11 +126,11 @@ class SigmoidRouter(nn.Module):
         self.scale = scale
 
     @property
-    def router_weight(self) -> nn.Parameter:
-        return self.weight
+    def balance_is_trainable(self) -> bool:
+        return self.weight.requires_grad
 
     @property
-    def selection_bias(self) -> nn.Parameter:
+    def balance_selection_bias(self) -> nn.Parameter:
         return self.e_score_correction_bias
 
     def forward(
@@ -476,9 +476,7 @@ class RoutedModel(Model):
 
     def full_finetuning_exclusions(self) -> set[nn.Parameter]:
         # The selection bias never participates in gradient descent.
-        return {
-            m.selection_bias for m in self.modules() if isinstance(m, BalanceableRouter)
-        }
+        return {r.balance_selection_bias for r in balanceable_routers(self)}
 
     def _forward_context(
         self,
