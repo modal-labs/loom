@@ -14,7 +14,6 @@ from torch import Tensor, nn
 from loom.block_scaled_tensor import BlockScaledModule, BlockScaledTensor
 from loom.flops import FlopBatch, FlopCount
 from loom.hardware import training_gpu_family
-from loom.kernels.moe.routing.router import sigmoid_topk
 from loom.kernels.moe.routing.rows import ExpertOutputNorm
 from loom.kernels.moe.weights.blockscaled import validate_activation_format
 from loom.layers.adapter_routing import AdapterRouting, ExpertBatch, use_expert_batch
@@ -30,6 +29,7 @@ from loom.layers.moe import (
     run_moe,
 )
 from loom.layers.moe_config import MoEActivation, MoEGradKeys
+from loom.layers.router import SigmoidRouter
 from loom.numerics import DType
 
 from .base import Model
@@ -95,33 +95,6 @@ class GatedMLP(nn.Module):
             pass_index=pass_index,
             save_preactivation=self.save_preactivation,
         )
-
-
-class SigmoidRouter(nn.Module):
-    """Select experts with a correction bias, then normalize the unbiased scores."""
-
-    def __init__(
-        self, hidden: int, experts: int, top_k: int, scale: float = 1.0
-    ) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(experts, hidden))
-        self.e_score_correction_bias = nn.Parameter(
-            torch.empty(experts, dtype=torch.float32)
-        )
-        self.top_k = top_k
-        self.scale = scale
-
-    def forward(
-        self, rows: Tensor, routes: LayerRouting | None = None
-    ) -> tuple[Tensor, Tensor]:
-        cached = routes.experts if routes is not None else None
-        chosen, ids = sigmoid_topk(
-            rows, self.weight, self.e_score_correction_bias, self.top_k, cached
-        )
-        if routes is not None and cached is None:
-            # Cache only the top-k probabilities and IDs, never full scores.
-            routes.experts = (chosen.detach(), ids)
-        return chosen / (chosen.sum(-1, keepdim=True) + 1e-20) * self.scale, ids
 
 
 class ExpertBank(BlockScaledModule):
@@ -446,6 +419,14 @@ class RoutedModel(Model):
     _save_preactivation: DType | None = None
     _checkpointed_fp4 = False
     _top_k: int
+
+    def full_finetuning_exclusions(self) -> set[nn.Parameter]:
+        # The selection bias never participates in gradient descent.
+        return {
+            m.e_score_correction_bias
+            for m in self.modules()
+            if isinstance(m, SigmoidRouter)
+        }
 
     def _forward_context(
         self,

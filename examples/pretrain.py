@@ -17,7 +17,8 @@ from torch import Tensor, nn
 from transformers import Qwen3Config
 
 from loom.flops import FlopBatch, FlopCount
-from loom.layers import QuantileRouter
+from loom.layers import SigmoidRouter
+from loom.load_balancing import ExpertBalanceConfig
 from loom.models.moe import ExpertBank, RoutedModel
 from loom.models.qwen3.model import Qwen3
 from loom.optimizer import MuonAdamWConfig
@@ -27,8 +28,8 @@ from loom.train import training_device
 class SparseMLP(nn.Module):
     def __init__(self, config: Qwen3Config, experts: int, top_k: int) -> None:
         super().__init__()
-        self.router = QuantileRouter(
-            config.hidden_size, experts, top_k, gain=0.5, dtype=torch.bfloat16
+        self.router = SigmoidRouter(
+            config.hidden_size, experts, top_k, dtype=torch.bfloat16
         )
         self.experts = ExpertBank(
             config.hidden_size,
@@ -134,6 +135,7 @@ def main() -> None:
         parallelism=Parallelism(num_gpus=world, ep=args.ep),
         microbatch_tokens=length,
         optimizer=MuonAdamWConfig(),
+        expert_balance=ExpertBalanceConfig.quantile_balancing(gain=0.5),
         moe_cuda_graph_max_tokens=0,
     )
     with training_device() as device:

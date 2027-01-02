@@ -39,7 +39,7 @@ from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
-from .layers.quantile_router import RouterBalance
+from .load_balancing import ExpertBalance, ExpertBalanceConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .optimizer import AdamWConfig, Optimizer, OptimizerConfig
@@ -111,6 +111,7 @@ class TrainingConfig:
     offload_optimizer_state: float = 0.0
     head_chunk_size: int | None = None
     fsdp_reduce_scatter: str | None = None
+    expert_balance: ExpertBalanceConfig | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "training_precision", DType(self.training_precision))
@@ -123,6 +124,10 @@ class TrainingConfig:
             raise ValueError("MXFP8 training uses stochastic rounding")
         if not isinstance(self.optimizer, OptimizerConfig):
             raise TypeError("optimizer must be an OptimizerConfig")
+        if self.expert_balance is not None and not isinstance(
+            self.expert_balance, ExpertBalanceConfig
+        ):
+            raise TypeError("expert_balance must be an ExpertBalanceConfig")
         if self.microbatch_tokens is not None and self.microbatch_tokens < 1:
             raise ValueError("microbatch_tokens must be positive")
         object.__setattr__(
@@ -431,11 +436,9 @@ class Trainer:
         self._params = (
             parameters_by_slot(self.model, optimizer) if optimizer is not None else []
         )
-        # Only full training owns the shared routing bias. A LoRA step
-        # must never change expert selection for another adapter.
-        self._balance = None
-        if optimizer is not None and optimizer.shards is not None:
-            self._balance = RouterBalance.for_model(self.model)
+        self._expert_balance = ExpertBalance.for_model(
+            self.model, self.config.expert_balance
+        )
         self._native_slots: set[int] = set()
         self._counts = torch.zeros(
             len(self._params),
@@ -560,17 +563,8 @@ class Trainer:
         self, microbatch: Microbatch, fn: ChunkLossFn | None, *, backward: bool
     ) -> MicrobatchResult:
         with self._execution(microbatch, backward=backward) as batch:
-            # Count real inputs, including masked prompts, exactly once.
-            # Checkpoint replay during backward must not record a second visit.
-            balance = self._balance if backward else None
-            collect = nullcontext()
-            if balance is not None:
-                docs = batch["layout"].documents
-                mask = None
-                if docs.real_lengths != docs.physical_lengths:
-                    mask = batch["row_indices"].flatten() >= 0
-                collect = balance.collect(mask)
-            with collect:
+            balance = self._expert_balance if backward else None
+            with balance.collect_batch(batch) if balance else nullcontext():
                 loss, scores, metrics = microbatch_loss(
                     self.model, batch, self.head_chunk_size, fn
                 )
@@ -604,8 +598,8 @@ class Trainer:
                 for p in self._params[i]:
                     p.grad = None
                 self._reset_counts(i)
-        if self._balance is not None:
-            self._balance.clear()
+        if self._expert_balance is not None:
+            self._expert_balance.clear()
 
     def _reset_counts(self, slot: int) -> None:
         self._counts[slot] = 0
@@ -676,7 +670,7 @@ class Trainer:
         updated_slots excludes slots with no valid targets across all ranks.
         Nonfinite slots are skipped and listed in the result. If every computed
         norm is nonfinite, raise FloatingPointError without taking an Adam step.
-        For trainable quantile routers, expert_counts reports the global
+        With expert balancing enabled, expert_counts reports the global
         assignment counts by router and expert before dispatch.
         Rejected arguments leave gradients pending. Otherwise selected gradients
         are cleared even on failure.
@@ -746,7 +740,11 @@ class Trainer:
             if active and scaled:
                 _step_by_scale(optimizer, scaled)
             elif active:
-                update = self._balance.prepare(self._group) if self._balance else None
+                update = (
+                    self._expert_balance.prepare(self._group)
+                    if self._expert_balance
+                    else None
+                )
                 optimizer.step()
                 if update is not None:
                     update.apply()

@@ -1,21 +1,70 @@
-"""Trainable sigmoid routing with auxiliary-loss-free quantile balancing."""
+"""Optional expert load balancing for full training."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Self
+from functools import partial
+from typing import TYPE_CHECKING, Self
 
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
+from .layers.router import SigmoidRouter
+
+if TYPE_CHECKING:
+    from .layers.context import TokenLayout
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExpertBalanceConfig:
+    """Expert load balancing for trainable sigmoid routers."""
+
+    gain: float
+
+    def __post_init__(self) -> None:
+        if not 0 < self.gain <= 1:
+            raise ValueError("Expected expert balance gain in (0, 1]")
+
+    @classmethod
+    def quantile_balancing(cls, *, gain: float = 1.0) -> Self:
+        """Move each selection bias toward its estimated load-balancing quantile.
+
+        A gain of 1 takes the full update. Smaller values smooth it across steps.
+        See Kimi K3, §2.3.3, Eq. 14 (https://arxiv.org/pdf/2607.24653#page=8).
+        """
+        return cls(gain=gain)
+
+
 _BINS = 1000
-_active: ContextVar[tuple[RouterBalance, Tensor | None] | None] = ContextVar(
-    "loom_router_balance", default=None
+_active: ContextVar[tuple[ExpertBalance, Tensor | None] | None] = ContextVar(
+    "loom_expert_balance", default=None
 )
+
+
+def expert_observer(
+    router: SigmoidRouter,
+) -> Callable[[Tensor, Tensor, Tensor], None] | None:
+    active = _active.get()
+    if active is None:
+        return None
+    balance, mask = active
+    if router not in balance._index:
+        return None
+    return partial(balance._record, router, mask=mask)
+
+
+def align_expert_mask(layout: TokenLayout) -> None:
+    """Follow the decoder's redistribution from zigzag to contiguous CP rows."""
+    active = _active.get()
+    if active is None or layout.plan is None:
+        return
+    balance, mask = active
+    if mask is not None:
+        _active.set((balance, layout.to_contiguous(mask[None]).flatten()))
 
 
 def _range(bias: Tensor) -> tuple[Tensor, Tensor]:
@@ -24,109 +73,66 @@ def _range(bias: Tensor) -> tuple[Tensor, Tensor]:
     return low, (bias.amax(-1, keepdim=True) + 1 - low) / _BINS
 
 
-class QuantileRouter(nn.Module):
-    """Select experts by corrected sigmoid score and weight by raw affinity.
-
-    Loom's Trainer adjusts the selection bias once per successful training
-    step. The gain interpolates toward a balanced assignment. No bias or
-    histogram update affects the current batch's predictions.
-
-    See Kimi K3, §2.3.3 (Quantile Balancing).
-    https://arxiv.org/pdf/2607.24653#page=8
-    """
-
-    def __init__(
-        self,
-        hidden: int,
-        experts: int,
-        top_k: int,
-        *,
-        gain: float = 0.1,
-        dtype: torch.dtype | None = None,
-        device: torch.device | str | None = None,
-    ) -> None:
-        super().__init__()
-        if hidden <= 0 or not 1 < top_k < experts:
-            raise ValueError("Expected positive hidden size and 1 < top_k < experts")
-        if not 0 < gain <= 1:
-            raise ValueError("Expected router gain in (0, 1]")
-        self.top_k = top_k
-        self.gain = gain
-        self.weight = nn.Parameter(
-            torch.empty(experts, hidden, device=device, dtype=dtype)
-        )
-        nn.init.normal_(self.weight, std=hidden**-0.5)
-        self.e_score_correction_bias = nn.Buffer(
-            torch.zeros(experts, dtype=torch.float32, device=device)
-        )
-
-    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
-        # A model-wide precision conversion must not round the running bias.
-        bias = self.e_score_correction_bias
-        super()._apply(fn, recurse)
-        if self.e_score_correction_bias.dtype != torch.float32:
-            self.e_score_correction_bias = bias.to(self.weight.device)
-        return self
-
-    def forward(self, rows: Tensor) -> tuple[Tensor, Tensor]:
-        from ..kernels.moe.routing.router import gather_scores, router_projection
-
-        if rows.ndim != 2 or rows.size(1) != self.weight.size(1):
-            raise ValueError("Expected router input [tokens, hidden]")
-        scores = router_projection(rows, self.weight).sigmoid()
-        # Break ties by expert ID, independent of batch size and replay.
-        ranked, order = (scores.detach() + self.e_score_correction_bias).sort(
-            descending=True, stable=True
-        )
-        ids = order[:, : self.top_k].contiguous()
-        active = _active.get()
-        if active is not None and self.training:
-            balance, mask = active
-            # Release both full sort outputs before binning every score.
-            cutoff = ranked[:, self.top_k : self.top_k + 1].contiguous()
-            del ranked, order
-            balance._record(self, scores, cutoff, ids, mask)
-        chosen = gather_scores(scores, ids)
-        return chosen / chosen.sum(-1, keepdim=True).clamp_min(1e-20), ids
-
-
 @dataclass
 class _BalanceUpdate:
-    routers: list[QuantileRouter]
+    routers: list[SigmoidRouter]
     biases: Tensor
     counts: Tensor
 
+    @torch.no_grad()
     def apply(self) -> None:
         for router, bias in zip(self.routers, self.biases, strict=True):
             router.e_score_correction_bias.copy_(bias)
 
 
-class RouterBalance:
+class ExpertBalance:
     """Pool pre-dispatch assignments over all token owners at the step boundary."""
 
     @classmethod
-    def for_model(cls, model: nn.Module) -> Self | None:
-        """Share one accumulator across the model's trainable quantile routers."""
+    def for_model(
+        cls, model: nn.Module, config: ExpertBalanceConfig | None
+    ) -> Self | None:
+        """Share one accumulator across the model's trainable sigmoid routers."""
+        if config is None:
+            return None
+        from .optimizer.accumulation import full_fine_tuning
+
+        if not full_fine_tuning(model):
+            raise ValueError(
+                "Expert balancing cannot update shared biases during LoRA training"
+            )
         routers = [
             m
             for m in model.modules()
-            if isinstance(m, QuantileRouter) and m.weight.requires_grad
+            if isinstance(m, SigmoidRouter) and m.weight.requires_grad
         ]
-        return cls(routers) if routers else None
+        return cls(routers, config)
 
-    def __init__(self, routers: list[QuantileRouter]) -> None:
+    def __init__(
+        self, routers: list[SigmoidRouter], config: ExpertBalanceConfig
+    ) -> None:
         if not routers:
-            raise ValueError("Expected at least one quantile router")
+            raise ValueError(
+                "Expert balancing requires at least one trainable SigmoidRouter"
+            )
         self._routers = routers
         self._index = {r: i for i, r in enumerate(routers)}
         experts = routers[0].e_score_correction_bias.numel()
         if any(r.e_score_correction_bias.numel() != experts for r in routers):
-            raise ValueError("Quantile routers must have the same number of experts")
+            raise ValueError(
+                "Expert balancing requires the same expert count in each router"
+            )
+        if any(not 1 < r.top_k < experts for r in routers):
+            raise ValueError("Expert balancing requires 1 < top_k < experts")
+        if any(
+            r.e_score_correction_bias.requires_grad
+            or r.e_score_correction_bias.dtype != torch.float32
+            for r in routers
+        ):
+            raise ValueError("Expert balancing requires a frozen FP32 correction bias")
         device = routers[0].e_score_correction_bias.device
         self._k = torch.tensor([r.top_k for r in routers], device=device)
-        self._gain = torch.tensor(
-            [r.gain for r in routers], dtype=torch.float32, device=device
-        )
+        self._gain = config.gain
         # Per layer, pack the input count followed by each expert's
         # histogram and assignment count. One collective covers all layers.
         self._total = torch.zeros(
@@ -135,6 +141,14 @@ class RouterBalance:
         self._pending = torch.empty_like(self._total)
         self._stats = self._pending[:, 1:].view(len(routers), experts, _BINS + 1)
         self._one = self._total.new_ones(1)
+
+    def collect_batch(self, batch: dict) -> AbstractContextManager[None]:
+        # Count masked prompts toward expert load, excluding only padding.
+        docs = batch["layout"].documents
+        mask = None
+        if docs.real_lengths != docs.physical_lengths:
+            mask = batch["row_indices"].flatten() >= 0
+        return self.collect(mask)
 
     @contextmanager
     def collect(self, mask: Tensor | None) -> Generator[None]:
@@ -153,15 +167,13 @@ class RouterBalance:
     @torch.no_grad()
     def _record(
         self,
-        router: QuantileRouter,
+        router: SigmoidRouter,
         scores: Tensor,
         cutoff: Tensor,
         ids: Tensor,
         mask: Tensor | None,
     ) -> None:
-        layer = self._index.get(router)
-        if layer is None:
-            return
+        layer = self._index[router]
         stats = self._stats[layer]
         # The (k+1)st corrected score is the boundary a candidate must beat.
         # Histogram the bias required to reach it for every expert and token.
@@ -203,5 +215,5 @@ class RouterBalance:
         fraction = (target - before) / count.clamp_min(1)
         estimate = low + width * (index + fraction).squeeze(-1)
         estimate -= estimate.mean(-1, keepdim=True)
-        gain = self._gain * (tokens > 0)
+        gain = (tokens > 0).float().mul_(self._gain)
         return _BalanceUpdate(self._routers, bias.lerp(estimate, gain[:, None]), counts)

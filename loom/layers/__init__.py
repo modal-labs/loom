@@ -4,7 +4,7 @@ from ..kernels.moe.routing.rows import ExpertOutputNorm
 from .linear import Linear, LoRALinear, attach_lora
 from .moe import MoEPlan, MoEWorkspace, build_moe_plan, run_moe
 from .moe_config import MoEActivation, MoEGradKeys
-from .quantile_router import QuantileRouter
+from .router import SigmoidRouter
 
 __all__ = [
     "ExpertOutputNorm",
@@ -14,7 +14,7 @@ __all__ = [
     "MoEGradKeys",
     "MoEPlan",
     "MoEWorkspace",
-    "QuantileRouter",
+    "SigmoidRouter",
     "attach_lora",
     "build_moe_plan",
     "run_moe",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import triton
 import triton.language as tl
@@ -264,6 +266,7 @@ def sigmoid_topk(
     cached: tuple[Tensor, Tensor] | None = None,
     *,
     bias_on_logits: bool = False,
+    observe: Callable[[Tensor, Tensor, Tensor], None] | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Return selected sigmoid probabilities and IDs for a bias-corrected router."""
     if x.ndim != 2 or weight.ndim != 2 or bias.shape != (weight.size(0),):
@@ -274,6 +277,7 @@ def sigmoid_topk(
         and x.dtype == weight.dtype == torch.bfloat16
         and weight.is_contiguous()
         and not weight.requires_grad
+        and observe is None
         and bias.is_contiguous()
         and bias.dtype == torch.float32
         and 1 <= k <= 16
@@ -284,7 +288,14 @@ def sigmoid_topk(
     scores = logits.sigmoid()
     if cached is None:
         keys = logits if bias_on_logits else scores
-        ids = (keys.detach() + bias.detach()).topk(k, sorted=False).indices
+        corrected = keys.detach() + bias.detach()
+        ids = corrected.topk(k, sorted=False).indices
+        if observe is not None:
+            # The best unselected score is the (k+1)st. Keep the exact same
+            # top-k order and tie breaking as an unobserved forward.
+            cutoff = corrected.scatter_(1, ids, -torch.inf).amax(1, keepdim=True)
+            del corrected
+            observe(scores.detach(), cutoff, ids)
     else:
         ids = cached[1]
     return gather_scores(scores, ids), ids

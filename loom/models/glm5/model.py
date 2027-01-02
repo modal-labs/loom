@@ -16,6 +16,7 @@ from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
+from loom.load_balancing import align_expert_mask
 from loom.numerics import DType
 
 from ..base import run_layer
@@ -214,15 +215,11 @@ class Glm5(RoutedModel):
         return cast(Sequence[Layer], self.backbone.layers)
 
     def full_finetuning_exclusions(self) -> set[nn.Parameter]:
-        # These affect only discrete top-k IDs. The mixture scores still
-        # differentiate through the router projection.
-        excluded: set[nn.Parameter] = set()
+        excluded = super().full_finetuning_exclusions()
         for layer in self.decoder_layers():
             attn = layer.self_attn
             if isinstance(attn, MLA) and attn.indexer is not None:
                 excluded.update(attn.indexer.parameters())
-            if isinstance(layer.mlp, MoE):
-                excluded.add(layer.mlp.gate.e_score_correction_bias)
         return excluded
 
     def configure_training(self, config: TrainingConfig) -> None:
@@ -244,6 +241,7 @@ class Glm5(RoutedModel):
     ) -> Tensor:
         if self.config.linear_attn_config:
             layout = layout.contiguous()
+            align_expert_mask(layout)
         x = self.backbone.embed_tokens(layout.to_contiguous(input_ids))
         rotary = None
         if images is not None:

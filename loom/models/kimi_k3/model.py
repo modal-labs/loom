@@ -12,6 +12,7 @@ from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
+from loom.load_balancing import align_expert_mask
 from loom.numerics import DType
 
 from ..base import run_layer
@@ -196,6 +197,7 @@ class KimiK3(RoutedModel):
         self, input_ids: Tensor, layout: TokenLayout, images: ImageBatch | None
     ) -> Tensor:
         layout = layout.contiguous()
+        align_expert_mask(layout)
         x = layout.inject(self.embed_tokens(layout.to_contiguous(input_ids)), images)
         return layout.restore(self._decode(x, layout))
 
