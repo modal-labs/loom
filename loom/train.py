@@ -34,12 +34,12 @@ from .engine import (
     _validate_inputs,
     prepare_microbatch,
 )
+from .expert_balance import ExpertBalance, ExpertBalanceConfig
 from .flops import FlopBatch, FlopCount, require_flop_count
 from .hardware import require_training_gpu, training_gpu_family
 from .kernels.attention.cp.layout import aligned_document_lengths
 from .layers.adapter_routing import AdapterRouting
 from .layers.lora_config import LoRAConfig
-from .load_balancing import ExpertBalance, ExpertBalanceConfig
 from .loss import ChunkLossFn, MicrobatchResult, microbatch_loss, restore_result
 from .numerics import DType, ParameterNumerics, UnrepresentedDType
 from .optimizer import AdamWConfig, Optimizer, OptimizerConfig

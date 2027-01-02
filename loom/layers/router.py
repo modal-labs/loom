@@ -39,8 +39,8 @@ class SigmoidRouter(nn.Module):
     def forward(
         self, rows: Tensor, routes: LayerRouting | None = None
     ) -> tuple[Tensor, Tensor]:
+        from ..expert_balance import expert_observer
         from ..kernels.moe.routing.router import sigmoid_topk
-        from ..load_balancing import expert_observer
 
         cached = routes.experts if routes is not None else None
         chosen, ids = sigmoid_topk(

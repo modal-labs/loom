@@ -9,6 +9,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from loom.expert_balance import align_expert_mask
 from loom.flops import FlopBatch, FlopCount
 from loom.kernels.moe.routing.router import router_projection
 from loom.layers.head import head_flops
@@ -16,7 +17,6 @@ from loom.layers.kda import KDA, kda_flops
 from loom.layers.linear import Linear, LoRALinear
 from loom.layers.mhc import hc_post, hc_read
 from loom.layers.mla import MLA, mla_flops
-from loom.load_balancing import align_expert_mask
 from loom.numerics import DType
 
 from ..base import run_layer

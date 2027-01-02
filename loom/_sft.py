@@ -30,7 +30,7 @@ from .engine import (
 )
 
 if TYPE_CHECKING:
-    from .load_balancing import ExpertBalance
+    from .expert_balance import ExpertBalance
     from .train import Trainer
 
 

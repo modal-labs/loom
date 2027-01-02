@@ -7,12 +7,12 @@ from typing import TYPE_CHECKING, cast
 
 from torch import Tensor, nn
 
+from loom.expert_balance import align_expert_mask
 from loom.kernels.residual.attention import residual_attention
 from loom.layers.kda import KDA
 from loom.layers.linear import Linear, LoRALinear, attach_configured_lora
 from loom.layers.mla import MLA
 from loom.layers.moe_config import MoEActivation
-from loom.load_balancing import align_expert_mask
 from loom.numerics import DType
 
 from ..base import run_layer
