@@ -25,8 +25,8 @@ from quack.cute_dsl_utils import get_max_active_clusters
 from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.math import F2
 from quack.epilogue.ops import ColVecLoad, RowVecLoad, TileStore
-from quack.gemm_base import GemmBase
 from quack.gemm_config import blockscaled_default_config, default_config
+from quack.gemm_kernel.base import GemmBase
 from quack.gemm_runtime.host import FakeArgCtx
 from quack.gemm_tvm_ffi_utils import (
     compile_gemm_kernel,
@@ -186,8 +186,15 @@ def _compile(
         "dstrow": ColVecLoad("dstrow"),
     }
     stores = (_PeerStore(),) if scatter else ()
+    mixin = None
+    if scatter:
+        mixin = (
+            _BlackwellStores
+            if capability[0] == 10 and tile_n % 64 == 0
+            else _VectorStores
+        )
 
-    @gemm_epilogue(outputs=stores, ops=ops)
+    @gemm_epilogue(outputs=stores, ops=ops, kernel_mixin=mixin)
     def project(
         acc: F2,
         dstrow: F2 | None = None,
@@ -210,46 +217,34 @@ def _compile(
         DType.NVFP4: Float4E2M1FN,
     }
     a_dtype = dtypes[activation_format]
-    a, b, d, c, m, n, k, experts = make_fake_gemm_tensors(
+    a, b, d, m, n, k, experts = make_fake_gemm_tensors(
         a_dtype,
         dtypes[fmt],
         None if stores else BFloat16,
-        BFloat16 if with_residual else None,
         "k",
         b_major,
         None if stores else "n",
-        "n" if with_residual else None,
         varlen_m=True,
         b_kn=True,
     )
     ctx = FakeArgCtx(m, n, k, experts, True, True)
-    args, vectors = [], {}
+    vectors = {}
     if stores:
-        args.append(("dstrow", "col"))
         vectors["dstrow"] = ops["dstrow"].host_fake_arg((Int64, 1), ctx)
         vectors["dest"] = stores[0].host_fake_arg((BFloat16, "n"), ctx)
     if with_residual:
-        args.append(("c", "c"))
+        vectors["c"] = project.ops["c"].host_fake_arg((BFloat16, "n"), ctx)
     if nvfp4:
-        args.append(("outer", "col"))
         vectors["outer"] = ops["outer"].host_fake_arg((Float32, 1), ctx)
     if with_bias:
-        args.append(("bias", "row"))
         vectors["bias"] = ops["bias"].host_fake_arg((BFloat16, 2), ctx)
-    # QuACK supports ragged block scaling in the mainloop. Its public epilogue
-    # frontend currently accepts the two options only in isolation.
-    cls = project._mint(
-        tuple(args), capability[0], False, False, (), RoundingMode.RN, (), False
+    # Compile directly so pipelined launches can reserve SMs for peer reads.
+    args = tuple(
+        (key, project.ops[key].fn_port) for key in vectors if key in project.ops
     )
+    cls = project._mint(args, capability[0], False, (), RoundingMode.RN, (), False)
     suffix = "_scatter" if scatter else ""
     name = f"loom_moe_projection{suffix}_{fmt}_m{tile_m}n{tile_n}"
-    if scatter:
-        stores_cls = (
-            _BlackwellStores
-            if capability[0] == 10 and tile_n % 64 == 0
-            else _VectorStores
-        )
-        cls = type("PeerProjection", (stores_cls, cls), {})
     arguments = cls.EpilogueArguments
     scale_dtype = Float8E4M3FN if fmt == DType.NVFP4 else Float8E8M0FNU
     fn = compile_gemm_kernel(
@@ -265,7 +260,6 @@ def _compile(
         a,
         b,
         d,
-        c,
         arguments(**vectors),
         make_fake_scheduler_args(False, False, experts),
         make_fake_varlen_args(True, False, False, m),
@@ -329,6 +323,8 @@ def project(
     vectors = {}
     if pointers is not None:
         vectors.update(dstrow=pointers, dest=out[:m])
+    if residual is not None:
+        vectors["c"] = residual
     if outer is not None:
         vectors["outer"] = outer
     if bias is not None:
@@ -337,7 +333,6 @@ def project(
         q,
         w,
         out[:m] if pointers is None else None,
-        residual,
         arguments(**vectors),
         make_scheduler_args(clusters, config.max_swizzle_size, None),
         make_varlen_args(cu, None, None),
