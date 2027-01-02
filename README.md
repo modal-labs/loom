@@ -313,18 +313,18 @@ SFT traces a separate replay per rank. Open `traces/rank-0000.json.gz` in [Perfe
 
 ### Pretraining
 
-[Pretrain a small MoE from scratch](examples/pretrain.py) with Qwen3 attention, two active experts out of eight per layer, and Muon. The example runs three steps on a counting sequence by default. The first command uses one GPU. The second uses two GPUs on the same NVLink domain.
+Loom supports pretraining with the same parallelism options and kernels as full fine-tuning, plus expert load balancing and Muon optimizer integration. See the [example of pretraining a small MoE from scratch](examples/pretrain.py) on toy data.
 
 ```bash
 uv run python -m examples.pretrain
+
+# Two GPUs on the same NVLink domain
 uv run torchrun --standalone --nproc-per-node=2 -m examples.pretrain --ep 2
 ```
 
-For your own data, pass `--data tokens.bin --vocab-size 32000` with the vocabulary size of your tokenizer. Supply a flat array of unsigned 32-bit token IDs. Each rank reads `--context-length` new targets per step, with one initial context token for the stream.
+For load balancing, [`loom.layers.QuantileRouter`](loom/layers/quantile_router.py) learns a routing bias without an auxiliary loss. The bias affects only expert selection. Mixture weights use the original sigmoid scores.
 
-For pretraining, [`loom.layers.QuantileRouter`](loom/layers/quantile_router.py) learns a selection bias without an auxiliary loss. The mixture weights use the original sigmoid scores. Use routers with the same expert count throughout the model and `1 < top_k < experts`.
-
-During full training, `trainer.forward_backward()` collects routing statistics. Masked prompts count toward load and padding is excluded. After a successful update, `trainer.optim_step()` moves each bias toward the estimated threshold for selecting that expert on `top_k / experts` of inputs. Its `expert_counts` metric reports global assignments before dispatch, one row per router.
+During full training, `trainer.forward_backward()` collects routing statistics. Masked prompts count toward load, and padding is excluded. After a successful update, `trainer.optim_step()` moves each bias toward the estimated threshold for selecting that expert on `top_k / experts` of inputs. Its `expert_counts` metric reports global assignments before dispatch, one row per router.
 
 ## Testing
 
