@@ -1,0 +1,193 @@
+"""Trainable sigmoid routing with auxiliary-loss-free quantile balancing."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Self
+
+import torch
+import torch.distributed as dist
+from torch import Tensor, nn
+
+_BINS = 1000
+_active: ContextVar[tuple[RouterBalance, Tensor | None] | None] = ContextVar(
+    "loom_router_balance", default=None
+)
+
+
+def _range(bias: Tensor) -> tuple[Tensor, Tensor]:
+    # Since scores are in [0, 1], every required bias fits in this interval.
+    low = bias.amin(-1, keepdim=True) - 1
+    return low, (bias.amax(-1, keepdim=True) + 1 - low) / _BINS
+
+
+class QuantileRouter(nn.Module):
+    """Select experts by corrected sigmoid score and weight by raw affinity.
+
+    Loom's Trainer adjusts the selection bias once per successful training
+    step. The gain interpolates toward a balanced assignment. No bias or
+    histogram update affects the current batch's predictions.
+    """
+
+    def __init__(
+        self,
+        hidden: int,
+        experts: int,
+        top_k: int,
+        *,
+        gain: float = 0.1,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> None:
+        super().__init__()
+        if hidden <= 0 or not 1 < top_k < experts:
+            raise ValueError("Expected positive hidden size and 1 < top_k < experts")
+        if not 0 < gain <= 1:
+            raise ValueError("Expected router gain in (0, 1]")
+        self.top_k = top_k
+        self.gain = gain
+        self.weight = nn.Parameter(
+            torch.empty(experts, hidden, device=device, dtype=dtype)
+        )
+        nn.init.normal_(self.weight, std=hidden**-0.5)
+        self.e_score_correction_bias = nn.Buffer(
+            torch.zeros(experts, dtype=torch.float32, device=device)
+        )
+
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
+        # A model-wide precision conversion must not round the running bias.
+        bias = self.e_score_correction_bias
+        super()._apply(fn, recurse)
+        if self.e_score_correction_bias.dtype != torch.float32:
+            self.e_score_correction_bias = bias.to(self.weight.device)
+        return self
+
+    def forward(self, rows: Tensor) -> tuple[Tensor, Tensor]:
+        from ..kernels.moe.routing.router import gather_scores, router_projection
+
+        if rows.ndim != 2 or rows.size(1) != self.weight.size(1):
+            raise ValueError("Expected router input [tokens, hidden]")
+        scores = router_projection(rows, self.weight).sigmoid()
+        # Break ties by expert ID, independent of batch size and replay.
+        ranked, order = (scores.detach() + self.e_score_correction_bias).sort(
+            descending=True, stable=True
+        )
+        ids = order[:, : self.top_k].contiguous()
+        active = _active.get()
+        if active is not None and self.training:
+            balance, mask = active
+            cutoff = ranked[:, self.top_k : self.top_k + 1]
+            balance._record(self, scores, cutoff, ids, mask)
+        chosen = gather_scores(scores, ids)
+        return chosen / chosen.sum(-1, keepdim=True).clamp_min(1e-20), ids
+
+
+@dataclass
+class _BalanceUpdate:
+    routers: list[QuantileRouter]
+    biases: Tensor
+    counts: Tensor
+
+    def apply(self) -> None:
+        for router, bias in zip(self.routers, self.biases, strict=True):
+            router.e_score_correction_bias.copy_(bias)
+
+
+class RouterBalance:
+    """Pool pre-dispatch assignments over all token owners at the step boundary."""
+
+    def __init__(self, routers: list[QuantileRouter]) -> None:
+        if not routers:
+            raise ValueError("Expected at least one quantile router")
+        self._routers = routers
+        self._index = {r: i for i, r in enumerate(routers)}
+        experts = routers[0].e_score_correction_bias.numel()
+        if any(r.e_score_correction_bias.numel() != experts for r in routers):
+            raise ValueError("Quantile routers must have the same number of experts")
+        device = routers[0].e_score_correction_bias.device
+        self._k = torch.tensor([r.top_k for r in routers], device=device)
+        self._gain = torch.tensor(
+            [r.gain for r in routers], dtype=torch.float32, device=device
+        )
+        self._packed = torch.zeros(
+            len(routers), 1 + experts * (_BINS + 1), dtype=torch.int32, device=device
+        )
+        self._tokens = self._packed[:, 0]
+        self._stats = self._packed[:, 1:].view(len(routers), experts, _BINS + 1)
+
+    @contextmanager
+    def collect(self, mask: Tensor | None) -> Generator[None]:
+        """Enter only for original forwards, never checkpoint recomputation."""
+        # A rejected custom loss must not contribute to a later retry.
+        previous = self._packed.clone()
+        token = _active.set((self, mask.int() if mask is not None else None))
+        try:
+            yield
+        except BaseException:
+            self._packed.copy_(previous)
+            raise
+        finally:
+            _active.reset(token)
+
+    @torch.no_grad()
+    def _record(
+        self,
+        router: QuantileRouter,
+        scores: Tensor,
+        cutoff: Tensor,
+        ids: Tensor,
+        mask: Tensor | None,
+    ) -> None:
+        layer = self._index.get(router)
+        if layer is None:
+            return
+        stats = self._stats[layer]
+        # The (k+1)st corrected score is the boundary a candidate must beat.
+        # Histogram the bias required to reach it for every expert and token.
+        low, width = _range(router.e_score_correction_bias)
+        bins = ((cutoff - scores - low) / width).long().clamp_(0, _BINS - 1)
+        valid = (
+            scores.new_ones(len(scores), dtype=torch.int32) if mask is None else mask
+        )
+        self._tokens[layer].add_(len(scores) if mask is None else mask.sum())
+        stats[:, :-1].scatter_add_(1, bins.T, valid.expand_as(bins.T))
+        stats[:, -1].scatter_add_(
+            0, ids.flatten(), valid[:, None].expand_as(ids).flatten()
+        )
+
+    def clear(self) -> None:
+        self._packed.zero_()
+
+    @torch.no_grad()
+    def prepare(self, group: dist.ProcessGroup | None) -> _BalanceUpdate:
+        """Validate a single pooled snapshot before any optimizer state changes."""
+        packed = self._packed
+        if group is not None:
+            packed = packed.clone()
+            dist.all_reduce(packed, group=group)
+        tokens = packed[:, 0]
+        stats = packed[:, 1:].view_as(self._stats)
+        hist, counts = stats[:, :, :-1], stats[:, :, -1].contiguous()
+        cdf = hist.cumsum(-1, dtype=torch.int32)
+        valid = (cdf[:, :, -1] == tokens[:, None]).all()
+        if not (valid & (counts.sum(-1) == tokens * self._k).all()):
+            raise RuntimeError(
+                "Router histograms or assignments disagree with token counts"
+            )
+
+        bias = torch.stack([r.e_score_correction_bias for r in self._routers])
+        low, width = _range(bias)
+        # Interpolate within the bin containing the k/E quantile. Only
+        # relative biases matter, so keep the new estimate centered.
+        target = (tokens * (self._k.float() / bias.size(1)))[:, None, None]
+        index = (cdf < target).sum(-1, keepdim=True)
+        count = hist.gather(-1, index)
+        before = cdf.gather(-1, index) - count
+        fraction = (target - before) / count.clamp_min(1)
+        estimate = low + width * (index + fraction).squeeze(-1)
+        estimate -= estimate.mean(-1, keepdim=True)
+        gain = self._gain * (tokens > 0)
+        return _BalanceUpdate(self._routers, bias.lerp(estimate, gain[:, None]), counts)
